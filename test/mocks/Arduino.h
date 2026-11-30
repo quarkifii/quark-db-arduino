@@ -244,16 +244,18 @@ unsigned long millis();
 void advanceMillis(unsigned long ms);
 inline void yield() {}
 
-// Hardware random source used for list instance ids: ESP.random() on
-// ESP8266 (Esp.h, pulled in by the core's Arduino.h) and esp_random() on
-// ESP32 (esp_system.h, pulled in by esp32-hal.h).
-#if defined(ESP8266)
+// Hardware random source and heap API used by QuarkDB: ESP.random() /
+// ESP.getFreeHeap() on ESP8266 and esp_random() / ESP.getFreeHeap() on ESP32.
 class EspClass {
  public:
+#if defined(ESP8266)
   uint32_t random() const;
+#endif
+  uint32_t getFreeHeap() const;
+  void setFreeHeap(uint32_t bytes);
 };
 extern EspClass ESP;
-#elif defined(ESP32)
+#if defined(ESP32)
 uint32_t esp_random();
 #endif
 

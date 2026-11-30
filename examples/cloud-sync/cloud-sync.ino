@@ -102,6 +102,7 @@ void loop() {
       }
     } else {
       mqtt.loop();  // delivers cloud answers to onMqttMessage()
+      quarkDB.reportStatus();  // reports dbStatus every 30s (or on getReport)
     }
   }
 

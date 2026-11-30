@@ -47,6 +47,7 @@ class DBReadProcessor {
     int getRecords(String listName, String selector, JsonDocument* resultDoc , int limitRows);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);
+    bool collectListNames(String& names);
     String getListNames();
 };
 

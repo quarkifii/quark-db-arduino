@@ -52,7 +52,9 @@ class CommandParser {
     void init(DBReadProcessor* readProcessor , DBWriteProcessor* writeProcessor);
     String processCommand(String command);
     void setMaxRecords(int maxRecords);
-    void setMaxRecordSize(int maxRecords);  
+    void setMaxRecordSize(int maxRecords);
+    int getMaxRecords() const;
+    int getMaxRecordSize() const;
 };
 
 #endif

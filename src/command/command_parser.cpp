@@ -337,3 +337,11 @@ void CommandParser::setMaxRecords(int maxRecords) {
 void CommandParser::setMaxRecordSize(int maxRecordSize) {
   this->maxRecordSize = maxRecordSize;
 }
+
+int CommandParser::getMaxRecords() const {
+  return this->maxRecords;
+}
+
+int CommandParser::getMaxRecordSize() const {
+  return this->maxRecordSize;
+}

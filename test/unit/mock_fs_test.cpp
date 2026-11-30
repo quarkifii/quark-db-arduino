@@ -124,3 +124,19 @@ TEST_F(MockFSTest, PowerLossDuringRemoveLeavesFile) {
   SPIFFS.powerOn();
   EXPECT_EQ(SPIFFS.readRaw("/f"), "abc");
 }
+
+TEST_F(MockFSTest, StorageMetricsTrackFilesAndTotalBytes) {
+  EXPECT_EQ(SPIFFS.totalBytes(), 1048576u);
+  EXPECT_EQ(SPIFFS.usedBytes(), 0u);
+  SPIFFS.setTotalBytes(65536);
+  SPIFFS.writeRaw("/a", "12345");
+  SPIFFS.writeRaw("/b", "678");
+  EXPECT_EQ(SPIFFS.totalBytes(), 65536u);
+  EXPECT_EQ(SPIFFS.usedBytes(), 8u);
+  FSInfo info;
+  ASSERT_TRUE(SPIFFS.info(info));
+  EXPECT_EQ(info.totalBytes, 65536u);
+  EXPECT_EQ(info.usedBytes, 8u);
+  SPIFFS.setInfoResult(false);
+  EXPECT_FALSE(SPIFFS.info(info));
+}

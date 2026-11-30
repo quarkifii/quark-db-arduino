@@ -51,12 +51,35 @@ static String jsonEscape(const String& in) {
   return out;
 }
 
+static void readStorageStats(size_t& usedSpiffs, size_t& availableSpiffs, size_t& totalSpiffs, uint32_t& freeHeap) {
+  usedSpiffs = 0;
+  availableSpiffs = 0;
+  totalSpiffs = 0;
+  freeHeap = ESP.getFreeHeap();
+  #if defined(ESP8266)
+    FSInfo fsInfo;
+    if (SPIFFS.info(fsInfo)) {
+      totalSpiffs = fsInfo.totalBytes;
+      usedSpiffs = fsInfo.usedBytes;
+      availableSpiffs = totalSpiffs >= usedSpiffs ? totalSpiffs - usedSpiffs : 0;
+    }
+  #elif defined(ESP32)
+    totalSpiffs = SPIFFS.totalBytes();
+    usedSpiffs = SPIFFS.usedBytes();
+    availableSpiffs = totalSpiffs >= usedSpiffs ? totalSpiffs - usedSpiffs : 0;
+  #endif
+}
+
 DBSyncManager::DBSyncManager() {
   oplog = NULL;
+  readProcessor = NULL;
   dbUtils = new DBUtils();
   transport = NULL;
   enabled = false;
   nextMid = 0;
+  maxRecords = __QUARKDB_MAX_RECORDS__;
+  maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
+  lastReportAt = millis();
 }
 
 // Message ids start at a random value so answers to messages of an earlier
@@ -76,8 +99,15 @@ DBSyncManager::~DBSyncManager() {
   delete dbUtils;
 }
 
-void DBSyncManager::init(DBOplog* oplog) {
+void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor) {
   this->oplog = oplog;
+  this->readProcessor = readProcessor;
+  this->lastReportAt = millis();
+}
+
+void DBSyncManager::setCoreConfig(int maxRecords, int maxRecordSize) {
+  this->maxRecords = maxRecords;
+  this->maxRecordSize = maxRecordSize;
 }
 
 bool DBSyncManager::enableSync(QuarkTransport* transport, const QuarkSyncConfig& config) {
@@ -96,6 +126,7 @@ bool DBSyncManager::enableSync(QuarkTransport* transport, const QuarkSyncConfig&
   this->transport = transport;
   this->config = config;
   this->enabled = true;
+  this->lastReportAt = millis();
   if (oplog != NULL) {
     oplog->setMaxBytes(config.maxOplogBytes);
   }
@@ -103,16 +134,20 @@ bool DBSyncManager::enableSync(QuarkTransport* transport, const QuarkSyncConfig&
 }
 
 void DBSyncManager::disableSync() {
+  // Keep transport and config so status reporting / getReport still work
   enabled = false;
-  transport = NULL;
 }
 
 bool DBSyncManager::isSyncEnabled() {
   return enabled;
 }
 
+bool DBSyncManager::transportConnected() {
+  return transport != NULL && transport->connected();
+}
+
 bool DBSyncManager::online() {
-  return enabled && transport != NULL && transport->connected();
+  return enabled && transportConnected();
 }
 
 // Smaller of the configured payload size and what the transport can carry
@@ -127,8 +162,8 @@ size_t DBSyncManager::payloadLimit() {
   return limit;
 }
 
-bool DBSyncManager::publish(const String& payload) {
-  if (!online()) {
+bool DBSyncManager::publishPayload(const String& payload) {
+  if (!transportConnected() || config.publishTopic.length() == 0) {
     return false;
   }
   if (payload.length() > payloadLimit()) {
@@ -140,6 +175,13 @@ bool DBSyncManager::publish(const String& payload) {
     return false;
   }
   return true;
+}
+
+bool DBSyncManager::publish(const String& payload) {
+  if (!enabled) {
+    return false;
+  }
+  return publishPayload(payload);
 }
 
 // Start of every message; the caller adds its fields and the closing brace
@@ -526,6 +568,136 @@ int DBSyncManager::syncCloud() {
   return queried;
 }
 
+String DBSyncManager::statusHeader(long chunk, unsigned long mid) {
+  String head = "{\"__quarkdb__msg__\":true,\"type\":\"dbStatus\"";
+  if (config.deviceId.length() > 0) {
+    head += ",\"dev\":\"" + jsonEscape(config.deviceId) + "\"";
+  }
+  head += ",\"mid\":" + String(mid) + ",\"i\":" + String(chunk);
+  return head;
+}
+
+String DBSyncManager::statusMetaJson() {
+  size_t usedSpiffs = 0;
+  size_t availableSpiffs = 0;
+  size_t totalSpiffs = 0;
+  uint32_t freeHeap = 0;
+  readStorageStats(usedSpiffs, availableSpiffs, totalSpiffs, freeHeap);
+
+  String out = ",\"storage\":{\"usedSpiffs\":" + String((unsigned long)usedSpiffs) +
+               ",\"availableSpiffs\":" + String((unsigned long)availableSpiffs) +
+               ",\"totalSpiffs\":" + String((unsigned long)totalSpiffs) +
+               ",\"freeHeap\":" + String((unsigned long)freeHeap) + "}";
+  out += ",\"syncConfig\":{\"isSyncEnabled\":" + String(enabled ? "true" : "false") +
+         ",\"maxOplogBytes\":" + String((unsigned long)config.maxOplogBytes) +
+         ",\"maxPayloadBytes\":" + String((unsigned long)config.maxPayloadBytes) +
+         ",\"restoreOnMismatch\":" + String(config.restoreOnMismatch ? "true" : "false") +
+         ",\"queryTimeoutMs\":" + String(config.queryTimeoutMs) +
+         ",\"maxInboundBytes\":" + String((unsigned long)config.maxInboundBytes) +
+         ",\"maxRestoreBytes\":" + String((unsigned long)config.maxRestoreBytes) +
+         ",\"restoreTimeoutMs\":" + String(config.restoreTimeoutMs) +
+         ",\"minCloudRequestIntervalMs\":" + String(config.minCloudRequestIntervalMs) + "}";
+  out += ",\"coreConfig\":{\"maxRecord\":" + String(maxRecords) +
+         ",\"maxRecordSize\":" + String(maxRecordSize) +
+         ",\"filterSize\":" + String(__QUARKDB_FILTER_SIZE__) +
+         ",\"updateCmdSize\":" + String(__QUARKDB_UPDATE_CMD_SIZE__) + "}";
+  return out;
+}
+
+String DBSyncManager::listStatusJson(const String& listName) {
+  int recordCount = readProcessor != NULL ? readProcessor->getRecordCount(listName) : 0;
+  if (recordCount < 0) {
+    recordCount = 0;
+  }
+  SyncListState* s = oplog != NULL ? oplog->get(listName) : NULL;
+  bool listSyncEnabled = (s != NULL && s->inst.length() > 0);
+  int syncState = 0;
+  long seq = 0;
+  long cloudSeq = -1;
+  int pending = 0;
+  if (listSyncEnabled) {
+    syncState = (int)s->state;
+    seq = s->seq;
+    cloudSeq = s->cloudSeq;
+    pending = oplog->countAfter(listName, s->cloudSeq < 0 ? 0 : s->cloudSeq);
+  }
+  return "{\"listName\":\"" + jsonEscape(listName) +
+         "\",\"recordCount\":" + String(recordCount) +
+         ",\"isListSyncEnabled\":" + String(listSyncEnabled ? "true" : "false") +
+         ",\"state\":" + String(syncState) +
+         ",\"seq\":" + String(seq) +
+         ",\"cloudSeq\":" + String(cloudSeq) +
+         ",\"pending\":" + String(pending) + "}";
+}
+
+bool DBSyncManager::sendStatusReport() {
+  if (!transportConnected() || config.publishTopic.length() == 0) {
+    return false;
+  }
+  String names;
+  if (readProcessor != NULL) {
+    readProcessor->collectListNames(names);
+  }
+  size_t limit = payloadLimit();
+  long chunk = 0;
+  unsigned int pos = 0;
+  while (true) {
+    unsigned long mid = newMid();
+    String head = statusHeader(chunk, mid);
+    String meta = (chunk == 0) ? statusMetaJson() : String("");
+    // Conservative wrapper using ",\"last\":false" (13 bytes >= ",\"last\":true" 12 bytes)
+    size_t baseLen = head.length() + 13 + meta.length() + 15 + 2;
+    if (baseLen > limit) {
+      Serial.println("ERROR: Sync message larger than max payload bytes (" + String((unsigned long)baseLen) + ")");
+      return false;
+    }
+    String items;
+    while (pos < names.length()) {
+      int nl = names.indexOf('\n', pos);
+      unsigned int nextPos = nl < 0 ? names.length() : (unsigned int)nl + 1;
+      String listName = nl < 0 ? names.substring(pos) : names.substring(pos, (unsigned int)nl);
+      if (listName.length() == 0) {
+        pos = nextPos;
+        continue;
+      }
+      String item = listStatusJson(listName);
+      size_t comma = items.length() > 0 ? 1 : 0;
+      if (baseLen + items.length() + comma + item.length() > limit) {
+        if (items.length() == 0 && chunk > 0) {
+          Serial.println("ERROR: Sync message larger than max payload bytes");
+          return false;
+        }
+        break;
+      }
+      if (comma) {
+        items += ",";
+      }
+      items += item;
+      pos = nextPos;
+    }
+    bool isLast = (pos >= names.length());
+    String payload = head + (isLast ? ",\"last\":true" : ",\"last\":false") + meta + ",\"listConfig\":[" + items + "]}";
+    if (!publishPayload(payload)) {
+      return false;
+    }
+    if (isLast) {
+      lastReportAt = millis();
+      return true;
+    }
+    chunk++;
+  }
+}
+
+bool DBSyncManager::reportStatus() {
+  if (!transportConnected() || config.publishTopic.length() == 0) {
+    return false;
+  }
+  if (millis() - lastReportAt < __QUARKDB_STATUS_REPORT_INTERVAL_MS__) {
+    return false;
+  }
+  return sendStatusReport();
+}
+
 // On demand pull. Returns 1 when the request went out, 0 when offline or
 // the publish failed, -1 when the list is not synced.
 int DBSyncManager::restoreFromCloud(String listName) {
@@ -563,7 +735,8 @@ bool DBSyncManager::isQuarkDBMessage(const char* topic, const String& payload) {
 }
 
 bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
-  if (!enabled || topic == NULL || !topicMatches(config.subscribeTopic.c_str(), topic)) {
+  if (transport == NULL || topic == NULL || config.subscribeTopic.length() == 0 ||
+      !topicMatches(config.subscribeTopic.c_str(), topic)) {
     return false;
   }
   if (payload.length() > config.maxInboundBytes) {
@@ -580,10 +753,16 @@ bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
     return false;
   }
   String type = msg["type"] | "";
-  String listName = msg["list"] | "";
   if (config.deviceId.length() > 0 && msg["dev"].is<const char*>() && config.deviceId != String(msg["dev"] | "")) {
     return false;  // addressed to another device
   }
+  if (type == "getReport") {
+    return sendStatusReport();
+  }
+  if (!enabled) {
+    return false;
+  }
+  String listName = msg["list"] | "";
   if (listName.length() == 0 || !dbUtils->validateListName(listName.c_str())) {
     return false;
   }

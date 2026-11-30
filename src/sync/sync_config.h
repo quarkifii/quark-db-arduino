@@ -41,6 +41,8 @@
 #define __QUARKDB_MAX_INSTANCE_HISTORY__  8
 // Recently published (message id, seq) pairs kept per list to correlate acks
 #define __QUARKDB_SYNC_ACK_WINDOW__  8
+// Periodic interval for QuarkDB::reportStatus() status reports to the cloud
+#define __QUARKDB_STATUS_REPORT_INTERVAL_MS__  30000UL
 
 // Whether a list may be rewritten from the cloud copy when the cloud holds a
 // different instance of the list (e.g. the device flash was wiped).

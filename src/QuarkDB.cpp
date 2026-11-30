@@ -38,6 +38,7 @@ QuarkDB::QuarkDB() {
   this->writeProcessor = nullptr;
   this->commandParser = nullptr;
   syncManager.init(&oplog);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
 }
 bool QuarkDB::init(byte fileMode) {
   this->fileMode = fileMode;
@@ -60,6 +61,8 @@ bool QuarkDB::init(byte fileMode) {
   commandParser->init(readProcessor, writeProcessor);
   // Sync state is re-read from flash, as after a reboot
   oplog.reset();
+  syncManager.init(&oplog, readProcessor);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
   writeProcessor->setListener(&syncManager);
   return true;
 }
@@ -70,6 +73,7 @@ void QuarkDB::setMaxRecords(int maxRecords) {
   readProcessor->setMaxRecords(maxRecords);
   writeProcessor->setMaxRecords(maxRecords);
   commandParser->setMaxRecords(maxRecords);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
 }
 
 // Sets the max record size each record in the list in the DB can handle based on memory of the solution
@@ -78,6 +82,7 @@ void QuarkDB::setMaxRecordSize(int maxRecordSize) {
   readProcessor->setMaxRecordSize(maxRecordSize);
   writeProcessor->setMaxRecordSize(maxRecordSize);
   commandParser->setMaxRecordSize(maxRecordSize);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
 }
 
 // Creates a list in the file system
@@ -122,6 +127,12 @@ void QuarkDB::processSerialCommand() {
         Serial.println("ERROR:Invalid command. Add \"QUARKDB>\" at start");
       } else {
         Serial.println(this->commandParser->processCommand(str));
+        if (commandParser->getMaxRecords() != maxRecords) {
+          setMaxRecords(commandParser->getMaxRecords());
+        }
+        if (commandParser->getMaxRecordSize() != maxRecordSize) {
+          setMaxRecordSize(commandParser->getMaxRecordSize());
+        }
       }
     } else {
       Serial.println("ERROR:Invalid command. Empty command->" + str);
@@ -212,4 +223,11 @@ int QuarkDB::restoreFromCloud(String listName) {
 
 bool QuarkDB::getSyncInfo(String listName, JsonDocument* info) {
   return syncManager.getSyncInfo(listName, info);
+}
+
+bool QuarkDB::reportStatus() {
+  if (readProcessor == nullptr) {
+    return false;
+  }
+  return syncManager.reportStatus();
 }

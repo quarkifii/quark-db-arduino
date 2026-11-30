@@ -93,6 +93,9 @@ class QuarkDB {
     int restoreFromCloud(String listName);
     // Sync state of a list: inst, seq, cloudSeq, state, pending, restore, dropped
     bool getSyncInfo(String listName, JsonDocument* info);
+    // Call in loop(): publishes a dbStatus report every 30s when connected,
+    // regardless of whether list sync is enabled or disableSync() was called.
+    bool reportStatus();
 };
 
 #endif

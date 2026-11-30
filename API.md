@@ -566,6 +566,19 @@ if (quarkDB.getSyncInfo("config", &info)) {
 }
 ```
 
+### Report Status
+```arduino
+void loop() {
+  mqtt.loop();
+  quarkDB.reportStatus();
+}
+```
+Call `reportStatus()` in `loop()`. Once `enableSync(&transport, config)` has attached a transport and topics, it publishes a `dbStatus` report every 30 seconds while connected (starting 30 seconds after `enableSync()`), regardless of whether any list has `enableListSync()` enabled or `disableSync()` was called. Returns `true` when a report was published, `false` otherwise.
+
+The cloud can also request an immediate report at any time by sending `{"__quarkdb__msg__":true,"type":"getReport"}` on `subscribeTopic`, which triggers `dbStatus` immediately and resets the 30-second timer.
+
+If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` and `coreConfig`, and `listConfig` is distributed across chunks without document data.
+
 ### Oplog and Rollover
 * `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1}`
 * `/__quarkdb__/<list>.oplog`: one line per change, oldest first
@@ -612,6 +625,7 @@ Device to cloud, on `publishTopic`:
 | `{"__quarkdb__msg__":true,"type":"op","list":"config","inst":"a1","seq":13,"mid":102,"op":"add","doc":{...}}` | One oplog entry. `op` is `add` (`doc`), `update` (`sel`, `doc`, `n`), `delete` (`sel`, `n`) or `drop` (the list was deleted; `inst` is the deleted instance). `sel` is the selector the cloud has to apply with the same matching rules as `getRecords()`. |
 | `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":103,"i":0,"last":true,"docs":[...],"crc":3421780262,"count":7}` | Full copy in chunks of at most `maxPayloadBytes`, each with its own `mid`. Chunk `0` replaces the cloud copy; the chunk with `last` commits it at `seq` and carries the integrity check: `count` documents in total and `crc`, the CRC-32 (IEEE, same as zlib's `crc32()`) over every document in compact JSON form followed by `\n`, in order, across all chunks. |
 | `{"__quarkdb__msg__":true,"type":"restore","list":"config","inst":"a1","seq":13,"mid":104}` | Please send your copy as `snapshot` chunks carrying this `mid`. |
+| `{"__quarkdb__msg__":true,"type":"dbStatus","mid":105,"i":0,"last":true,"storage":{...},"syncConfig":{"isSyncEnabled":true,...},"coreConfig":{...},"listConfig":[...]}` | Device status report sent every 30s by `reportStatus()` or immediately on `getReport`. `syncConfig.isSyncEnabled` reflects `isSyncEnabled()`. Chunked via `i`/`last` when exceeding `maxPayloadBytes` (`storage`/`syncConfig`/`coreConfig` on chunk `0`; `listConfig` entries across chunks without record data). |
 
 Cloud to device, on `subscribeTopic`:
 | Message | Meaning |
@@ -620,5 +634,6 @@ Cloud to device, on `subscribeTopic`:
 | `{"__quarkdb__msg__":true,"type":"ack","list":"config","mid":102}` | Acknowledges the message published with that `mid` (`inst` optional, must match if present). Moves the known cloud position forward to the seq that message carried, never backwards; never triggers a resend. |
 | `{"__quarkdb__msg__":true,"type":"request","list":"config","inst":"a1","from":34,"to":45}` | The cloud found a gap and asks for a range. Handled like a `status` with `seq` = `from - 1`: the device replays from `from` to its latest entry, or sends a snapshot when its oplog no longer reaches back to `from` (rolled over) or `from` is beyond what it ever issued. Throttled by `minCloudRequestIntervalMs`. |
 | `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":104,"i":0,"last":true,"docs":[...],"crc":...,"count":...}` | Answer to `restore`, same shape as above, every chunk carrying the `mid` of the `restore`. Chunks must arrive in order starting at `0`; `inst` is read from chunk `0`. The last chunk must carry `crc` and `count` computed as above; the device compares them with what it staged and installs the copy only on a match. Documents are compacted by the device before hashing, so the cloud's wire formatting does not matter, but the documents must be the compact strings it received from the device (key order and number formatting are part of the checksum). |
+| `{"__quarkdb__msg__":true,"type":"getReport"}` | Asks the device to immediately publish `dbStatus` (bypassing and resetting the 30-second `reportStatus()` timer). |
 
 For any issue please reach out to xxxxxxxxxxxxxxxxxxx or raise an issue

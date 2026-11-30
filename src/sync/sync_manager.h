@@ -77,6 +77,9 @@
 //       maxRestoreBytes and within restoreTimeoutMs. The staged copy only
 //       replaces the local list if the "crc" and "count" of the last chunk
 //       match what was staged; otherwise the restore is discarded
+//   {"type":"getReport"}
+//       asks the device to immediately publish a chunked "dbStatus" report
+//       with storage, syncConfig, coreConfig and listConfig (without data)
 //
 // Defensive rules: nothing here loops or retries by itself. Every outbound
 // message is caused by a local change, by syncCloud(), or by exactly one
@@ -87,6 +90,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include "../QuarkTransport.h"
+#include "../reader/read_processor.h"
 #include "../utils/db_utils.h"
 #include "../writer/write_listener.h"
 #include "sync_config.h"
@@ -95,16 +99,26 @@
 class DBSyncManager : public DBWriteListener {
   private:
     DBOplog* oplog;
+    DBReadProcessor* readProcessor;
     DBUtils* dbUtils;
     QuarkTransport* transport;
     QuarkSyncConfig config;
     bool enabled;
     unsigned long nextMid;
+    int maxRecords;
+    int maxRecordSize;
+    unsigned long lastReportAt;
     unsigned long newMid();
+    bool transportConnected();
     bool online();
     size_t payloadLimit();
+    bool publishPayload(const String& payload);
     bool publish(const String& payload);
     String header(const char* type, const String& listName, const String& inst, unsigned long mid);
+    String statusHeader(long chunk, unsigned long mid);
+    String statusMetaJson();
+    String listStatusJson(const String& listName);
+    bool sendStatusReport();
     bool sendQuery(SyncListState* state);
     bool sendRestore(SyncListState* state);
     bool sendDrop(SyncListState* state, const String& inst);
@@ -122,7 +136,8 @@ class DBSyncManager : public DBWriteListener {
   public:
     DBSyncManager();
     ~DBSyncManager();
-    void init(DBOplog* oplog);
+    void init(DBOplog* oplog, DBReadProcessor* readProcessor = NULL);
+    void setCoreConfig(int maxRecords, int maxRecordSize);
     bool enableSync(QuarkTransport* transport, const QuarkSyncConfig& config);
     void disableSync();
     bool isSyncEnabled();
@@ -130,6 +145,7 @@ class DBSyncManager : public DBWriteListener {
     bool disableListSync(String listName);
     bool isListSyncEnabled(String listName);
     int syncCloud();
+    bool reportStatus();
     bool isQuarkDBMessage(const char* topic, const String& payload);
     bool handleMessage(const char* topic, const String& payload);
     int restoreFromCloud(String listName);

@@ -158,43 +158,53 @@ String DBReadProcessor::listNameFromPath(String path) {
   return "";
 }
 
-String DBReadProcessor::getListNames() {
-  String lists = "Lists found are..";
+bool DBReadProcessor::collectListNames(String& names) {
+  names = "";
   #if defined (ESP8266)
   Dir dir = SPIFFS.openDir("/");
-     while (dir.next()) {
-       String listName = listNameFromPath(dir.fileName());
-       if (listName != "") {
-         lists = lists + "\n" + listName;
-       }
-     }
-     if(lists == "Lists found are..") {
-       return " No Lists Found";
-     }
-     return lists;
+  while (dir.next()) {
+    String listName = listNameFromPath(dir.fileName());
+    if (listName != "") {
+      if (names.length() > 0) {
+        names += "\n";
+      }
+      names += listName;
+    }
+  }
+  return true;
   #elif defined(ESP32)
-    File root = SPIFFS.open("/");
-    if(!root.isDirectory()){
-        Serial.println(" - not a directory");
-        return "ERROR : File error";
+  File root = SPIFFS.open("/");
+  if (!root || !root.isDirectory()) {
+    Serial.println(" - not a directory");
+    return false;
+  }
+  File file = root.openNextFile();
+  while (file) {
+    String fileName = String(file.path());
+    String listName = listNameFromPath(fileName);
+    file.close();
+    if (listName != "") {
+      if (names.length() > 0) {
+        names += "\n";
+      }
+      names += listName;
     }
-    File file = root.openNextFile();
-    String fileName;
-    while(file){
-     fileName = String(file.path());
-     String listName = listNameFromPath(fileName);
-     if(listName != "") {
-        lists = lists + "\n" + listName;
-     }
-     file.close();
-     file = root.openNextFile();
-    }
-    root.close();
-    if(lists == "Lists found are..") {
-      return " No Lists Found";
-    }
-    return lists;
+    file = root.openNextFile();
+  }
+  root.close();
+  return true;
   #endif
+}
+
+String DBReadProcessor::getListNames() {
+  String names;
+  if (!collectListNames(names)) {
+    return "ERROR : File error";
+  }
+  if (names == "") {
+    return " No Lists Found";
+  }
+  return "Lists found are..\n" + names;
 }
 
 
