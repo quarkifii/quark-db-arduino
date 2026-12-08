@@ -28,6 +28,7 @@
 
 HardwareSerial Serial;
 fs::MockFS SPIFFS;
+EspClass ESP;
 
 unsigned long millis() {
   using namespace std::chrono;

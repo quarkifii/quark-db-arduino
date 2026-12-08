@@ -53,7 +53,7 @@ To use a different image or volume name, set `QUARKDB_TEST_IMAGE` or
 
 | Mock | Provides |
 |------|----------|
-| `mocks/Arduino.h` | `String` (Arduino semantics on top of `std::string`), `Print`, `Printable`, `Stream`, `byte`, `delay`, `millis`, and a `HardwareSerial Serial` double |
+| `mocks/Arduino.h` | `String` (Arduino semantics on top of `std::string`), `Print`, `Printable`, `Stream`, `byte`, `delay`, `millis`, a `HardwareSerial Serial` double and an `ESP` double for the heap statistics (`getFreeHeap`, `getMaxFreeBlockSize`, `getMaxAllocHeap`) |
 | `mocks/FS.h` | `fs::File`, `fs::Dir` and an in-memory `SPIFFS` (`exists/open/remove/openDir`, ESP32 `open("/")` + `openNextFile`) |
 | `mocks/SPIFFS.h`, `mocks/SPI.h` | Thin shims so the ESP32 includes compile |
 | `mocks/mock_globals.cpp` | The single `Serial` and `SPIFFS` instances |
@@ -77,22 +77,42 @@ SPIFFS.powerLossAfterOpen("w");       // cut power right after the next "w" open
 SPIFFS.powerLossOnRemove(true);       // cut power mid-remove; file survives half-erased
 SPIFFS.powerOn();                     // "reboot": flash keeps what was persisted
 SPIFFS.rename(from, to);              // SPIFFS rules: fails if `to` exists
+SPIFFS.failWriteAfter(n);             // "flash full": only n more bytes can be written
+SPIFFS.unlimitedWrites();             // lift the write limit again
+SPIFFS.failRename();                  // make every rename() fail (failRename(false) clears)
+ESP.setFreeHeap(bytes);               // free heap the library sees (largest block = same)
+ESP.setFreeHeap(bytes, largestBlock); // ... with a fragmented heap
+ESP.reset();                          // back to 40000 bytes, a typical ESP8266
 Serial.feed("QUARKDB>db.x.count()\n"); // drive processSerialCommand()
 Serial.output();                      // everything the library printed
 ```
 
+Library layout touched by these tests: `src/utils/format_utils.h` (on-disk
+formats: list files and archives, framing, table traversal),
+`src/utils/memory_utils.h` (heap planning), `src/utils/db_utils.h` (list
+names, paths, recovery, enumeration), `src/reader/list_reader.h`
+(`DBListReader` streams a file, `DBChunkReader` reads a loaded block) and
+`src/writer/list_writer.h` (`DBListWriter`, `DBHashPrint`). `exportAll` and
+`importAll` are drivers over one function per phase (measure + table,
+sections, trailer / table, stage sections, trailer, commit).
+
 `unit/test_helpers.h` has the `QuarkDBTest` fixture: a fresh FS and an
 initialised `QuarkDB db` for every test, plus `add()`, `update()`,
-`seedPeople()` and `findNames()` helpers.
+`seedPeople()` and `findNames()` helpers, and `compactHeader()` / `frame()`
+to build the bytes of a compact list file by hand.
 
 ## Layout
 
 | File | Covers |
 |------|--------|
 | `unit/quarkdb_crud_test.cpp` | Public API: init, create/delete list, add, count, find (all operators, dot paths, `$eleMatch`, limits), update, delete, FS failure paths, and an end-to-end flow |
+| `unit/compact_list_test.cpp` | Compact lists (`createList(name, true)`): header and frame bytes, every CRUD operation, JSON and compact lists side by side, old header-less files, corrupt and torn frames, power loss, and `db.create(name, true)` / `show lists` on the CLI |
+| `unit/import_export_test.cpp` | `exportList`/`importList` in both formats, `exportAll`/`importAll` archives (table of contents, checksum, truncation, corruption, the `__QUARKDB_MAX_EXPORT_LISTS__` limit, stale rewrite files, rollback on full flash / failed rename / power loss), `removeAllLists`, and the matching CLI commands |
+| `unit/memory_planning_test.cpp` | Memory planning: streaming operations handle 100 KB+ lists with a tiny (mocked) heap; `importList` loads the whole file and is refused up front (nothing staged) when it does not fit; `importAll` loads one list section at a time, planning for the largest section only, with contiguous byte ranges in the table; fragmented heap; empty files; 60 KB records; records above a lowered max record size are skipped but never dropped; CLI `set max_record_size` |
+| `unit/list_limit_test.cpp` | `setMaxListCount` / `set max_list_count=`: default, clamping to `__QUARKDB_MAX_EXPORT_LISTS__`, enforcement on `createList`, `importList`, `importAll` and `exportAll` |
 | `unit/filter_processor_test.cpp` | `DBFilterProcessor` matching rules in isolation |
 | `unit/command_parser_test.cpp` | The `QUARKDB>` serial CLI |
-| `unit/db_utils_test.cpp` | List-name and digit validation |
+| `unit/db_utils_test.cpp` | List-name, digit and file-path validation |
 | `unit/mock_fs_test.cpp` | Checks that the mock filesystem behaves correctly |
 | `unit/power_loss_test.cpp` | Crash safety: power cut while writing `.tmp`, before or during the remove of `.jsonl` (including a half-erased file), during recovery, and mid-append, plus recovery on every operation |
 
@@ -113,14 +133,50 @@ initialised `QuarkDB db` for every test, plus `add()`, `update()`,
   end with one, so a partial line left by a power cut can't swallow the next
   record. Partial lines are skipped by reads and counts, and dropped by the
   next rewrite.
+- **Compact lists.** `createList(name, true)` writes a 6-byte header
+  (`0xC1 "QDBC" 0x01`) and stores each record as
+  `[uint16 len][MessagePack][uint16 len]` (see `src/utils/format_utils.h`).
+  The format is detected from the header, so `.tmp`/`.new` recovery and the
+  list name rules are unchanged. Reads stop at an incomplete frame; a frame
+  with a valid length but unreadable payload is skipped like a corrupt JSON
+  line. `addRecord()` checks in O(1) that the last frame is complete and, if
+  not, rewrites the list without it before appending, so a torn frame can
+  never misalign later records.
+- **Memory planning.** Only `importList` and `importAll` load data into
+  memory, and only they are gated by `DBMemoryUtils::hasHeapFor()`
+  (`src/utils/memory_utils.h`: block + 2 × `maxRecordSize` + 8 KB of free
+  heap, and one free block for the block, read from the `ESP` object).
+  `importList` loads the whole file; `importAll` reads the archive's table
+  of contents, allocates one block for the largest list section and loads
+  one section at a time, re-reading table entries from the file instead of
+  keeping them, so its memory does not grow with the number of lists (capped
+  at `maxListCount`, itself capped at `__QUARKDB_MAX_EXPORT_LISTS__`). Both parse the loaded bytes with
+  `DBChunkReader` (`src/reader/list_reader.h`). Every other operation
+  streams records through one fixed buffer of `min(file size,
+  maxRecordSize)` bytes (`DBListReader`) and is not gated. Nothing grows a buffer while reading or
+  relies on `malloc()` returning `NULL` (on a board it crashes instead). A
+  frame longer than the buffer is read through and skipped, and any
+  operation that would have to drop it (rewrite, export, import) fails
+  instead. Compact appends reject records larger than `maxRecordSize`, and
+  the CLI's `set max_record_size=` reaches the processors.
+- **Import / export.** `exportList` and `exportAll` write straight to the
+  target path (it is overwritten) and remove it again if a write fails.
+  `importList` and `importAll` stage everything into `.tmp` files, validate
+  strictly (every record must parse and be an object; archives must end with
+  a matching record count and FNV-1a checksum) and only then rename to
+  `.new` and install, so a failure leaves the existing lists untouched and a
+  power loss during the install is rolled forward by `recoverList()`.
+  Paths get a leading `/`, must be at most 31 characters, and exports are
+  refused inside `/__quarkdb__/`.
 - **Error codes.** `getRecords()`, `getRecordCount()`, `updateRecords()` and
   `deleteRecords()` all return `-1` for a missing or invalid list, a bad
   selector, or a filesystem error.
-- **TBD stubs.** `removeRecords()` and `removeAllLists()` return `false` and
-  `getDBStat()` returns `nullptr` until they're implemented. The processor
-  `setMaxRecords()`/`setMaxRecordSize()` store the value but don't enforce it
-  yet. The test build doesn't use `--gc-sections`, so any declared-but-undefined
-  method that gets called fails the build.
+- **TBD stubs.** `removeRecords()` returns `false` and `getDBStat()`
+  returns `nullptr` until they're implemented. The processor
+  `setMaxRecords()` stores the value but doesn't enforce it yet, and
+  `setMaxRecordSize()` is enforced for compact lists only. The test build
+  doesn't use `--gc-sections`, so any declared-but-undefined method that
+  gets called fails the build.
 - **Update replaces.** `updateRecords()` replaces the whole document instead
   of merging fields. The tests treat this as intended behaviour.
 - **Not fixed yet:** the `CommandParser` constructor assigns `fileMode` and

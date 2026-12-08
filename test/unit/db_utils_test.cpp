@@ -62,3 +62,30 @@ TEST(DBUtils, IsTokenDigit) {
   EXPECT_FALSE(u.isTokenDigit("12a"));
   EXPECT_FALSE(u.isTokenDigit(" 1"));
 }
+
+TEST(DBUtils, NormalizeFilePathAddsLeadingSlashAndTrims) {
+  DBUtils u;
+  EXPECT_EQ(u.normalizeFilePath("backup.dm"), "/backup.dm");
+  EXPECT_EQ(u.normalizeFilePath("/backup.dm"), "/backup.dm");
+  EXPECT_EQ(u.normalizeFilePath("  data/out.jsonl "), "/data/out.jsonl");
+}
+
+TEST(DBUtils, NormalizeFilePathRejectsUnusablePaths) {
+  DBUtils u;
+  EXPECT_EQ(u.normalizeFilePath(""), "");
+  EXPECT_EQ(u.normalizeFilePath("   "), "");
+  EXPECT_EQ(u.normalizeFilePath("/"), "");
+  EXPECT_EQ(u.normalizeFilePath("dir/"), "");
+  EXPECT_EQ(u.normalizeFilePath("/abcdefghijklmnopqrstuvwxyz1234"), "/abcdefghijklmnopqrstuvwxyz1234");  // 31 chars
+  EXPECT_EQ(u.normalizeFilePath("/abcdefghijklmnopqrstuvwxyz12345"), "");                                // 32 chars
+  EXPECT_EQ(u.normalizeFilePath("abcdefghijklmnopqrstuvwxyz12345"), "");                                 // 32 with the slash
+}
+
+TEST(DBUtils, IsDBPath) {
+  DBUtils u;
+  EXPECT_TRUE(u.isDBPath("/__quarkdb__/people.jsonl"));
+  EXPECT_TRUE(u.isDBPath("/__quarkdb__/x"));
+  EXPECT_FALSE(u.isDBPath("/people.jsonl"));
+  EXPECT_FALSE(u.isDBPath("/__quarkdb__"));
+  EXPECT_FALSE(u.isDBPath("/other/__quarkdb__/x"));
+}
