@@ -45,26 +45,13 @@ inline std::string newPath(const std::string& listName) {
   return "/__quarkdb__/" + listName + ".new";
 }
 
-// Header every compact list file starts with (see src/format/list_format.h)
-inline std::string compactHeader() {
-  return std::string("\xC1QDBC\x01", 6);
-}
-
-// One compact record frame: [uint16 len LE][MessagePack payload][uint16 len LE]
-inline std::string frame(const std::string& payload) {
-  std::string len;
-  len.push_back(static_cast<char>(payload.size() & 0xFF));
-  len.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
-  return len + payload + len;
-}
-
 // Resets the mocked SPIFFS and Serial and gives every test an initialised DB.
 class QuarkDBTest : public ::testing::Test {
  protected:
   void SetUp() override {
     SPIFFS.reset();
     Serial.reset();
-    ESP.reset();
+    ESP.setFreeHeap(200000);
     ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
   }
 

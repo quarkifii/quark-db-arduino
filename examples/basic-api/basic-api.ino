@@ -31,8 +31,6 @@ double round2(float value) {
 // Then we retrieve and match
 void loop() {
   // creating a list:
-  // (use quarkDB.createList("testList", true) for a compact list that stores
-  //  its records as MessagePack; every call below works the same on it)
   Serial.println("Creating List..");
   bool cStatus = quarkDB.createList("testList");
   if(cStatus) {
