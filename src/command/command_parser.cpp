@@ -24,14 +24,9 @@
 //CLI implementation
 //Examples in serial interface
 //QUARKDB>db.create("test")
-//QUARKDB>db.create("test", true)            compact list
 //QUARKDB>db.test.add({"test" : 22})
 //QUARKDB>db.test.find({"test" : 22})
 //QUARKDB>db.delete("test")
-//QUARKDB>db.exportList("test", "test.jsonl", false)
-//QUARKDB>db.importList("test", "test.jsonl", false)
-//QUARKDB>db.exportAll("quarkdb-export.dm")
-//QUARKDB>db.importAll("quarkdb-export.dm")
 #include "../reader/read_processor.h"
 #include "../writer/write_processor.h"
 #include "command_parser.h"
@@ -48,9 +43,6 @@ CommandParser::CommandParser(byte mode) {
   this->chipSelect = chipSelect;
   this->maxRecords = __QUARKDB_MAX_RECORDS__;
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
-  this->maxListCount = __QUARKDB_MAX_LIST_COUNT__;
-  this->readProcessor = NULL;
-  this->writeProcessor = NULL;
   dbUtils = new DBUtils();
 }
 
@@ -88,7 +80,7 @@ String CommandParser::processCommand(String cmd) {
     maxRecordsIn.trim();
     if (dbUtils->isTokenDigit(maxRecordsIn.c_str())) {
       int maxRecordsInt = atoi(maxRecordsIn.c_str());
-      setMaxRecords(maxRecordsInt);
+      this->maxRecords = maxRecordsInt;
       return " Successfully set";
     } else {
       return "ERROR:Invalid value";
@@ -99,18 +91,8 @@ String CommandParser::processCommand(String cmd) {
     maxRecordSizeIn.trim();
     if (dbUtils->isTokenDigit(maxRecordSizeIn.c_str())) {
       int maxRecordSizeInt = atoi(maxRecordSizeIn.c_str());
-      setMaxRecordSize(maxRecordSizeInt);
+      this->maxRecordSize = maxRecordSizeInt;
       return " Successfully set";
-    } else {
-      return "ERROR:Invalid value";
-    }
-  }
-  if (mainRefCommand.startsWith("set max_list_count=")) {
-    String maxListCountIn = mainRefCommand.substring(mainRefCommand.indexOf("=") + 1);
-    maxListCountIn.trim();
-    if (dbUtils->isTokenDigit(maxListCountIn.c_str())) {
-      setMaxListCount(atoi(maxListCountIn.c_str()));
-      return " Successfully set to " + String(maxListCount);
     } else {
       return "ERROR:Invalid value";
     }
@@ -142,32 +124,20 @@ String CommandParser::processCommand(String cmd) {
     if (tokenCount == 1 && dotCount == 1 && tokStr == "create") {
       String fullCommand = sterilizeCommandPart(coreCmd);
       if(fullCommand != "") return fullCommand;
-      return processCreateCommand(coreCmd);
+      String lName = preProcessCommand(coreCmd);
+      if (!lName.startsWith("ERROR:")) {
+        return processCreate(lName);
+      }
+      return lName;
     }
     if (tokenCount == 1 && dotCount == 1 && tokStr == "delete") {
       String fullCommand = sterilizeCommandPart(coreCmd);
       if(fullCommand != "") return fullCommand;
-      return processDeleteCommand(coreCmd);
-    }
-    if (tokenCount == 1 && dotCount == 1 && tokStr == "importList") {
-      String fullCommand = sterilizeCommandPart(coreCmd);
-      if(fullCommand != "") return fullCommand;
-      return processImportList(coreCmd);
-    }
-    if (tokenCount == 1 && dotCount == 1 && tokStr == "exportList") {
-      String fullCommand = sterilizeCommandPart(coreCmd);
-      if(fullCommand != "") return fullCommand;
-      return processExportList(coreCmd);
-    }
-    if (tokenCount == 1 && dotCount == 1 && tokStr == "exportAll") {
-      String fullCommand = sterilizeCommandPart(coreCmd);
-      if(fullCommand != "") return fullCommand;
-      return processExportAll(coreCmd);
-    }
-    if (tokenCount == 1 && dotCount == 1 && tokStr == "importAll") {
-      String fullCommand = sterilizeCommandPart(coreCmd);
-      if(fullCommand != "") return fullCommand;
-      return processImportAll(coreCmd);
+      String lName = preProcessCommand(coreCmd);
+      if (!lName.startsWith("ERROR:")) {
+        return processDelete(lName);
+      }
+      return lName;
     }
     if (tokenCount == 1 && tokStr.length() > 0) {
       listName = tokStr;
@@ -220,204 +190,19 @@ String CommandParser::processCommand(String cmd) {
   return "Invalid Command -> " + cmd.substring(8);
 }
 
-// Splits the argument list of db.xxx(...) into values. Each argument is
-// either a string in double quotes or a bare word such as true/false;
-// quoted[i] tells which. Returns the argument count, or -1 on a syntax error.
-int CommandParser::parseArguments(String command, String* values, bool* quoted, int maxArguments) {
-  String argList = command.substring(command.indexOf("(") + 1, command.lastIndexOf(")"));
-  argList.trim();
-  int count = 0;
-  unsigned int pos = 0;
-  while (pos < argList.length()) {
-    if (count == maxArguments) {
-      return -1;
-    }
-    char c = argList[pos];
-    if (c == '"') {
-      int closing = argList.indexOf('"', pos + 1);
-      if (closing < 0) {
-        return -1;
-      }
-      values[count] = argList.substring(pos + 1, closing);
-      quoted[count] = true;
-      pos = closing + 1;
-    } else {
-      int comma = argList.indexOf(',', pos);
-      unsigned int end = comma < 0 ? argList.length() : (unsigned int)comma;
-      values[count] = argList.substring(pos, end);
-      values[count].trim();
-      quoted[count] = false;
-      if (values[count].length() == 0) {
-        return -1;
-      }
-      pos = end;
-    }
-    count++;
-    // Only whitespace may follow, then a comma or the end
-    while (pos < argList.length() && isspace((unsigned char)argList[pos])) {
-      pos++;
-    }
-    if (pos < argList.length()) {
-      if (argList[pos] != ',') {
-        return -1;
-      }
-      pos++;
-      while (pos < argList.length() && isspace((unsigned char)argList[pos])) {
-        pos++;
-      }
-      if (pos == argList.length()) {
-        return -1;
-      }
-    }
-  }
-  return count;
-}
-
-// Parses a bare true/false argument; returns an error message or ""
-String CommandParser::parseBoolArgument(String value, bool* result) {
-  value.toLowerCase();
-  if (value == "true") {
-    *result = true;
-    return "";
-  }
-  if (value == "false") {
-    *result = false;
-    return "";
-  }
-  return "ERROR:Use true or false for the compact flag ->" + value;
-}
-
-// db.create("list") or db.create("list", true) for a compact list
-String CommandParser::processCreateCommand(String command) {
-  String values[2];
-  bool quoted[2];
-  int count = parseArguments(command, values, quoted, 2);
-  if (count < 1 || !quoted[0]) {
+// Preprocess command to create and delete list
+String CommandParser::preProcessCommand(String command) {
+  String listName = command.substring(command.indexOf("(") + 1, command.lastIndexOf(")"));
+  listName.trim();
+  if (!listName.startsWith("\"") || listName.lastIndexOf("\"") != (int)listName.length() - 1) {
     return "ERROR:Enclose list name in double quotes(\")";
   }
-  String listName = values[0];
-  listName.trim();
-  if (listName.length() == 0) {
+  String fList = listName.substring(listName.indexOf("\"") + 1, listName.lastIndexOf("\""));
+  fList.trim();
+  if (fList.length() == 0) {
     return "ERROR:Empty List Name ->" + command;
   }
-  if (count == 1) {
-    return processCreate(listName, false);
-  }
-  if (quoted[1]) {
-    return "ERROR:Use true or false for the compact flag ->" + values[1];
-  }
-  bool isCompact = false;
-  String error = parseBoolArgument(values[1], &isCompact);
-  if (error != "") {
-    return error;
-  }
-  return processCreate(listName, isCompact);
-}
-
-// db.delete("list")
-String CommandParser::processDeleteCommand(String command) {
-  String values[1];
-  bool quoted[1];
-  int count = parseArguments(command, values, quoted, 1);
-  if (count < 1 || !quoted[0]) {
-    return "ERROR:Enclose list name in double quotes(\")";
-  }
-  String listName = values[0];
-  listName.trim();
-  if (listName.length() == 0) {
-    return "ERROR:Empty List Name ->" + command;
-  }
-  return processDelete(listName);
-}
-
-// db.importList("list", "file", true|false)
-String CommandParser::processImportList(String command) {
-  String values[3];
-  bool quoted[3];
-  int count = parseArguments(command, values, quoted, 3);
-  if (count < 2 || !quoted[0] || !quoted[1]) {
-    return "ERROR:Use db.importList(\"listName\", \"filePath\", true|false)";
-  }
-  bool isCompact = false;
-  if (count == 3) {
-    if (quoted[2]) {
-      return "ERROR:Use true or false for the compact flag ->" + values[2];
-    }
-    String error = parseBoolArgument(values[2], &isCompact);
-    if (error != "") {
-      return error;
-    }
-  }
-  String listName = values[0];
-  listName.trim();
-  if (!dbUtils->validateListName(listName.c_str())) {
-    return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
-  }
-  int records = writeProcessor->importList(listName, values[1], isCompact);
-  if (records < 0) {
-    return "Failed to import ->" + listName;
-  }
-  return "Successfully imported " + String(records) + " records ->" + listName;
-}
-
-// db.exportList("list", "file", true|false)
-String CommandParser::processExportList(String command) {
-  String values[3];
-  bool quoted[3];
-  int count = parseArguments(command, values, quoted, 3);
-  if (count < 2 || !quoted[0] || !quoted[1]) {
-    return "ERROR:Use db.exportList(\"listName\", \"filePath\", true|false)";
-  }
-  bool isCompact = false;
-  if (count == 3) {
-    if (quoted[2]) {
-      return "ERROR:Use true or false for the compact flag ->" + values[2];
-    }
-    String error = parseBoolArgument(values[2], &isCompact);
-    if (error != "") {
-      return error;
-    }
-  }
-  String listName = values[0];
-  listName.trim();
-  if (!dbUtils->validateListName(listName.c_str())) {
-    return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
-  }
-  int records = readProcessor->exportList(listName, values[1], isCompact);
-  if (records < 0) {
-    return "Failed to export ->" + listName;
-  }
-  return "Successfully exported " + String(records) + " records ->" + listName;
-}
-
-// db.exportAll("file")
-String CommandParser::processExportAll(String command) {
-  String values[1];
-  bool quoted[1];
-  int count = parseArguments(command, values, quoted, 1);
-  if (count < 1 || !quoted[0]) {
-    return "ERROR:Use db.exportAll(\"filePath\")";
-  }
-  int lists = readProcessor->exportAll(values[0]);
-  if (lists < 0) {
-    return "Failed to export all lists ->" + values[0];
-  }
-  return "Successfully exported " + String(lists) + " lists ->" + values[0];
-}
-
-// db.importAll("file")
-String CommandParser::processImportAll(String command) {
-  String values[1];
-  bool quoted[1];
-  int count = parseArguments(command, values, quoted, 1);
-  if (count < 1 || !quoted[0]) {
-    return "ERROR:Use db.importAll(\"filePath\")";
-  }
-  int lists = writeProcessor->importAll(values[0]);
-  if (lists < 0) {
-    return "Failed to import all lists ->" + values[0];
-  }
-  return "Successfully imported " + String(lists) + " lists ->" + values[0];
+  return fList;
 }
 
 // Preprocess command to perform list specific operations
@@ -515,14 +300,14 @@ String CommandParser::processAdd(String listName, String json) {
   }
 }
 // Process list addition in the db
-String CommandParser::processCreate(String listName, bool isCompact) {
+String CommandParser::processCreate(String listName) {
   listName.trim();
   if (!dbUtils->validateListName(listName.c_str())) {
     return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
   }
-  bool status = writeProcessor->createList(listName, isCompact);
+  bool status = writeProcessor->createList(listName);
   if (status) {
-    return "Successfully created ->" + listName + (isCompact ? " [compact]" : "");
+    return "Successfully created ->" + listName;
   } else {
     return "Failed to create ->" + listName;
   }
@@ -542,38 +327,21 @@ String CommandParser::processDelete(String listName) {
 }
 
 
-// Sets the max records shown by the CLI; "set max_records=" passes it on
-// to the processors as QuarkDB::setMaxRecords() does
+// Sets the max records shown by the CLI
 void CommandParser::setMaxRecords(int maxRecords) {
   this->maxRecords = maxRecords;
-  if (readProcessor != NULL) {
-    readProcessor->setMaxRecords(maxRecords);
-  }
-  if (writeProcessor != NULL) {
-    writeProcessor->setMaxRecords(maxRecords);
-  }
 }
 
-// Sets the max number of lists; "set max_list_count=" passes it on to the
-// processors, which enforce it and cap it at __QUARKDB_MAX_EXPORT_LISTS__
-void CommandParser::setMaxListCount(int maxListCount) {
-  this->maxListCount = dbUtils->clampMaxListCount(maxListCount);
-  if (readProcessor != NULL) {
-    readProcessor->setMaxListCount(maxListCount);
-  }
-  if (writeProcessor != NULL) {
-    writeProcessor->setMaxListCount(maxListCount);
-  }
-}
-
-// Sets the max record size. The processors plan their record buffers from
-// it, so "set max_record_size=" passes it on to them as well
+// Sets the max record size shown by the CLI
+// TBD: value is reported but not enforced yet
 void CommandParser::setMaxRecordSize(int maxRecordSize) {
   this->maxRecordSize = maxRecordSize;
-  if (readProcessor != NULL) {
-    readProcessor->setMaxRecordSize(maxRecordSize);
-  }
-  if (writeProcessor != NULL) {
-    writeProcessor->setMaxRecordSize(maxRecordSize);
-  }
+}
+
+int CommandParser::getMaxRecords() const {
+  return this->maxRecords;
+}
+
+int CommandParser::getMaxRecordSize() const {
+  return this->maxRecordSize;
 }

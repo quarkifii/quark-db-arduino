@@ -24,12 +24,10 @@ void loop() {
   quarkDB.processSerialCommand();
 }
 //examples
-// command to show all lists (compact lists are marked with [compact])
+// command to show all lists
 //QUARKDB>show lists
 // command to create list
 //QUARKDB>db.create("testMyList")
-// command to create a compact list (records stored as MessagePack instead of JSON lines)
-//QUARKDB>db.create("compactList", true)
 // command to add simple objects to lists
 // use db.<listName>.command
 //QUARKDB>db.testMyList.add({"t1" : 21.4})
@@ -57,20 +55,5 @@ void loop() {
 //QUARKDB>db.testMyList.delete({"t1" : 23.3})
 // command to do delete list
 //QUARKDB>db.delete("testMyList")
-// commands to change the limits (see API.md, "Prerequisites and design guidelines")
-//QUARKDB>set max_record_size=600
-//QUARKDB>set max_records=600
-//QUARKDB>set max_list_count=20
-// command to export a list to a file, as JSON lines (false) or compact (true)
-//QUARKDB>db.exportList("testMyList", "outfile.jsonl", false)
-//QUARKDB>db.exportList("testMyList", "outfile.qdb", true)
-// command to import a file as a list, replacing a list of the same name.
-// The list takes the form of the file: JSON lines (false) or compact (true)
-//QUARKDB>db.importList("testMyList", "inputfile.jsonl", false)
-//QUARKDB>db.importList("testMyList", "inputfile.qdb", true)
-// command to export all lists to one file
-//QUARKDB>db.exportAll("quarkdb-export.dm")
-// command to restore all lists from that file (existing lists are removed first)
-//QUARKDB>db.importAll("quarkdb-export.dm")
 
 

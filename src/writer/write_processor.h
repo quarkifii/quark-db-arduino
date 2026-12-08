@@ -27,9 +27,7 @@
 #include <ArduinoJson.h>
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
-#include "list_writer.h"
-#include "../reader/list_reader.h"
-#include <vector>
+#include "write_listener.h"
 
 class DBWriteProcessor {
   
@@ -38,39 +36,24 @@ class DBWriteProcessor {
     int chipSelect;
     int maxRecords;
     int maxRecordSize;
-    int maxListCount;
     String databaseName;
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
+    DBWriteListener* listener;
     int updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson);
     int deleteFromJson(String listName, JsonDocument* filterDoc);
     int rewriteList(String listName, JsonDocument* filterDoc, const String* updateObjectJson);
-    bool repairList(String listName);
-    bool listLimitReached(String listName);
-    // importList phases
-    bool loadFile(String path, uint8_t** data, size_t* size);
-    int stageListFromFile(String path, bool isCompact, String tempFileName);
-    bool installStagedList(String listName);
-    // importAll phases
-    bool readArchiveTable(File* in, String path, uint32_t* hash, size_t* listCount, uint32_t* totalRecords, size_t* largestSection);
-    bool stageArchiveSection(File* in, String path, DBArchiveEntry* entry, uint8_t* section, uint32_t* hash, uint32_t* recordCount);
-    bool stageArchiveSections(File* in, String path, size_t listCount, uint8_t* section, uint32_t* hash, uint32_t* recordCount);
-    bool verifyArchiveTrailer(File* in, String path, uint32_t hash, uint32_t recordCount, uint32_t totalRecords);
-    void discardArchiveLists(File* in, size_t listCount);
-    bool commitArchiveLists(File* in, size_t listCount);
   public:
     DBWriteProcessor(byte fileMode);
-    bool createList(String listName, bool isCompact = false);
+    bool createList(String listName);
     bool deleteList(String listName);
-    bool deleteAllLists();
     int updateRecords(String listName , String selector,JsonObject* jsonObject);
     int deleteRecords(String listName , String selector);
     bool addRecord(String listName, JsonObject* jsonObject);
-    int importList(String listName, String filePath, bool isCompact);
-    int importAll(String filePath);
     void setMaxRecords(int maxRecords);
-    void setMaxRecordSize(int maxRecords);
-    void setMaxListCount(int maxListCount);
+    void setMaxRecordSize(int maxRecords);          
+    // Observer notified after every successful write (API and CLI); NULL disables
+    void setListener(DBWriteListener* listener);
 };
 
 #endif

@@ -27,8 +27,6 @@
 #include <ArduinoJson.h>
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
-#include "list_reader.h"
-#include "../writer/list_writer.h"
 
 class DBReadProcessor {
   private:
@@ -36,29 +34,20 @@ class DBReadProcessor {
     int chipSelect;
     int maxRecords;
     int maxRecordSize;
-    int maxListCount;
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
     int queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows);
     bool innerObjectParse(JsonPair kvx,JsonVariant jsonCheckObject);
     int queryJsonCount(String listName);
-    int exportListRecords(String listName, DBListWriter* writer);
-    // exportAll phases
-    int measureListSection(DBArchiveEntry* entry);
-    bool writeArchiveTable(DBHashPrint* out, std::vector<String>* names, std::vector<uint32_t>* recordCounts, uint32_t* totalRecords);
-    bool writeListSection(DBHashPrint* out, String listName, uint32_t expectedRecords);
-    bool writeArchiveSections(DBHashPrint* out, std::vector<String>* names, std::vector<uint32_t>* recordCounts);
-    bool writeArchiveTrailer(File* out, DBHashPrint* hashed, uint32_t totalRecords);
+    String listNameFromPath(String path);
   public:
     DBReadProcessor(byte fileMode);
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDoc , int limitRows);
-    int exportList(String listName, String filePath, bool isCompact);
-    int exportAll(String filePath);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);
-    void setMaxListCount(int maxListCount);
+    bool collectListNames(String& names);
     String getListNames();
 };
 

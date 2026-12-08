@@ -26,6 +26,10 @@
 #include "reader/read_processor.h"
 #include "writer/write_processor.h"
 #include "command/command_parser.h"
+#include "QuarkTransport.h"
+#include "sync/sync_config.h"
+#include "sync/oplog.h"
+#include "sync/sync_manager.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
@@ -36,21 +40,18 @@ class QuarkDB {
     byte fileMode;
     int maxRecords;
     int maxRecordSize;
-    int maxListCount;
     String databaseName;
     DBReadProcessor* readProcessor;
     DBWriteProcessor* writeProcessor;
     CommandParser* commandParser;
+    DBOplog oplog;
+    DBSyncManager syncManager;
   public:
     QuarkDB();
     bool init(byte mode);
-    bool createList(String listName, bool isCompact = false);
+    bool createList(String listName);
     void processSerialCommand();
     bool deleteList(String listName);
-    bool importList(String listName, String filePath, bool isCompact);
-    bool exportList(String listName, String filePath, bool isCompact);
-    bool exportAll(String filePath);
-    bool importAll(String filePath);
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDocument);
     int getRecords(String listName, String selector, JsonDocument* resultDocument , int limitRows);
@@ -60,10 +61,41 @@ class QuarkDB {
     bool removeRecords(String listName); 
     bool removeAllLists(); 
     void setMaxRecords(int maxRecords);
-    void setMaxRecordSize(int maxRecordSize);
-    void setMaxListCount(int maxListCount);
-    int getMaxListCount();
+    void setMaxRecordSize(int maxRecordSize);       
     JsonDocument * getDBStat();
+
+    // ---- Cloud backup over MQTT (see sync/sync_manager.h for the protocol) ----
+    // Attach the transport and configuration. Lists still need enableListSync().
+    bool enableSync(QuarkTransport* transport, const QuarkSyncConfig& config);
+    // Detach the transport; changes keep accumulating in the oplogs
+    void disableSync();
+    bool isSyncEnabled();
+    // Start logging changes of an existing list. Persists across reboots.
+    bool enableListSync(String listName, QuarkListSyncOptions options = QuarkListSyncOptions());
+    // Stop logging and forget the oplog of a list (the cloud copy is left as is)
+    bool disableListSync(String listName);
+    bool isListSyncEnabled(String listName);
+    // Call once the MQTT connection is (re)established: subscribes and asks
+    // the cloud what it holds for every synced list. Returns the number of
+    // lists processed or -1 when offline / sync not enabled.
+    int syncCloud();
+    // Check whether a received payload is a QuarkDB sync message
+    // (JSON object with "__quarkdb__msg__": true).
+    bool isQuarkDBMessage(const char* topic, String payload);
+    bool isQuarkDBMessage(const char* topic, const uint8_t* payload, unsigned int length);
+    // Feed every message received on the subscribe topic. Returns true if
+    // the message was a sync message and was handled.
+    bool handleMessage(const char* topic, String payload);
+    bool handleMessage(const char* topic, const uint8_t* payload, unsigned int length);
+    // On demand pull of the cloud copy, which replaces the local list once
+    // its snapshot arrives through handleMessage(). 1 = requested, 0 = offline,
+    // -1 = list not synced.
+    int restoreFromCloud(String listName);
+    // Sync state of a list: inst, seq, cloudSeq, state, pending, restore, dropped
+    bool getSyncInfo(String listName, JsonDocument* info);
+    // Call in loop(): publishes a dbStatus report every 30s when connected,
+    // regardless of whether list sync is enabled or disableSync() was called.
+    bool reportStatus();
 };
 
 #endif
