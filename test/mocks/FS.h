@@ -103,16 +103,6 @@ class Dir {
   int idx_ = -1;
 };
 
-// ESP8266-style filesystem usage metadata.
-struct FSInfo {
-  size_t totalBytes = 0;
-  size_t usedBytes = 0;
-  size_t blockSize = 8192;
-  size_t pageSize = 256;
-  size_t maxOpenFiles = 5;
-  size_t maxPathLength = 32;
-};
-
 class MockFS {
  public:
   // SPIFFS_OBJ_NAME_LEN is 32 on ESP8266 and ESP32, including the NUL.
@@ -151,7 +141,7 @@ class MockFS {
   File open(const String& path, const char* mode = "r") { return open(path.c_str(), mode); }
   // SPIFFS semantics: fails if `from` is missing or `to` already exists.
   bool rename(const char* from, const char* to) {
-    if (poweredOff_ || !files_.count(from) || files_.count(to) || strlen(to) > kMaxPathLen) return false;
+    if (poweredOff_ || failRename_ || !files_.count(from) || files_.count(to) || strlen(to) > kMaxPathLen) return false;
     files_[to] = files_[from];
     files_.erase(from);
     return true;
@@ -200,20 +190,6 @@ class MockFS {
   Dir openDir(const char* path) { return Dir(listUnder(path)); }
   Dir openDir(const String& path) { return openDir(path.c_str()); }
 
-  // Storage usage APIs matching ESP32 (totalBytes/usedBytes) and ESP8266 (info).
-  size_t totalBytes() const { return totalBytes_; }
-  size_t usedBytes() const {
-    size_t n = 0;
-    for (auto& kv : files_) n += kv.second->size();
-    return n;
-  }
-  bool info(FSInfo& out) const {
-    if (poweredOff_ || !infoResult_) return false;
-    out.totalBytes = totalBytes_;
-    out.usedBytes = usedBytes();
-    return true;
-  }
-
   // ---- test helpers ----
   void reset() {
     files_.clear();
@@ -224,11 +200,22 @@ class MockFS {
     beginResult_ = true;
     mounted_ = false;
     beginCalls_ = 0;
-    totalBytes_ = 1048576;
-    infoResult_ = true;
+    writeBudget_ = kUnlimited;
+    failRename_ = false;
   }
-  void setTotalBytes(size_t bytes) { totalBytes_ = bytes; }
-  void setInfoResult(bool ok) { infoResult_ = ok; }
+  // Simulate a full flash: only `bytes` more bytes can be written (across
+  // all files), every write after that returns 0 until reset().
+  void failWriteAfter(size_t bytes) { writeBudget_ = bytes; }
+  void unlimitedWrites() { writeBudget_ = kUnlimited; }
+  // Make every rename() fail until cleared.
+  void failRename(bool fail = true) { failRename_ = fail; }
+  // Called by File::write; false when the write budget is used up.
+  bool consumeWriteBudget() {
+    if (writeBudget_ == kUnlimited) return true;
+    if (writeBudget_ == 0) return false;
+    writeBudget_--;
+    return true;
+  }
   // Simulate a power cut immediately after the next open() with this mode.
   // Every later write/remove/rename/open is dropped until powerOn().
   void powerLossAfterOpen(const std::string& mode) { powerLossModes_.insert(mode); }
@@ -288,12 +275,13 @@ class MockFS {
   bool beginResult_ = true;
   bool mounted_ = false;
   int beginCalls_ = 0;
-  size_t totalBytes_ = 1048576;
-  bool infoResult_ = true;
+  static constexpr size_t kUnlimited = static_cast<size_t>(-1);
+  size_t writeBudget_ = kUnlimited;
+  bool failRename_ = false;
 };
 
 inline size_t File::write(uint8_t c) {
-  if (!writable() || (fs_ && fs_->poweredOff())) return 0;
+  if (!writable() || (fs_ && (fs_->poweredOff() || !fs_->consumeWriteBudget()))) return 0;
   content_->push_back(static_cast<char>(c));
   return 1;
 }
@@ -307,7 +295,6 @@ inline File File::openNextFile(const char* mode) {
 
 using fs::Dir;
 using fs::File;
-using fs::FSInfo;
 
 extern fs::MockFS SPIFFS;
 

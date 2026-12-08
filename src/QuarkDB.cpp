@@ -34,11 +34,7 @@
 QuarkDB::QuarkDB() {
   this->maxRecords = __QUARKDB_MAX_RECORDS__;
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
-  this->readProcessor = nullptr;
-  this->writeProcessor = nullptr;
-  this->commandParser = nullptr;
-  syncManager.init(&oplog);
-  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
+  this->maxListCount = __QUARKDB_MAX_LIST_COUNT__;
 }
 bool QuarkDB::init(byte fileMode) {
   this->fileMode = fileMode;
@@ -59,11 +55,6 @@ bool QuarkDB::init(byte fileMode) {
   this->writeProcessor = new DBWriteProcessor(fileMode);
   this->commandParser = new CommandParser(fileMode);
   commandParser->init(readProcessor, writeProcessor);
-  // Sync state is re-read from flash, as after a reboot
-  oplog.reset();
-  syncManager.init(&oplog, readProcessor);
-  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
-  writeProcessor->setListener(&syncManager);
   return true;
 }
 
@@ -73,7 +64,6 @@ void QuarkDB::setMaxRecords(int maxRecords) {
   readProcessor->setMaxRecords(maxRecords);
   writeProcessor->setMaxRecords(maxRecords);
   commandParser->setMaxRecords(maxRecords);
-  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
 }
 
 // Sets the max record size each record in the list in the DB can handle based on memory of the solution
@@ -82,16 +72,52 @@ void QuarkDB::setMaxRecordSize(int maxRecordSize) {
   readProcessor->setMaxRecordSize(maxRecordSize);
   writeProcessor->setMaxRecordSize(maxRecordSize);
   commandParser->setMaxRecordSize(maxRecordSize);
-  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
 }
 
-// Creates a list in the file system
-bool QuarkDB::createList(String listName) {
-  return writeProcessor->createList(listName);
+// Sets the max number of lists the DB may hold: createList, importList and
+// importAll refuse to go beyond it and exportAll bundles at most that many.
+// Capped at __QUARKDB_MAX_EXPORT_LISTS__, the hard limit of the archive
+// format; a smaller value keeps list enumeration and archives small.
+void QuarkDB::setMaxListCount(int maxListCount) {
+  DBUtils utils;
+  this->maxListCount = utils.clampMaxListCount(maxListCount);
+  readProcessor->setMaxListCount(this->maxListCount);
+  writeProcessor->setMaxListCount(this->maxListCount);
+  commandParser->setMaxListCount(this->maxListCount);
+}
+
+// The max number of lists in effect
+int QuarkDB::getMaxListCount() {
+  return this->maxListCount;
+}
+
+// Creates a list in the file system. With isCompact the records are stored
+// as MessagePack (ArduinoJson serializeMsgPack) instead of JSON lines.
+bool QuarkDB::createList(String listName, bool isCompact) {
+  return writeProcessor->createList(listName, isCompact);
 }
 // Deletes a list in the file system
 bool QuarkDB::deleteList(String listName) {
   return writeProcessor->deleteList(listName);
+}
+// Replaces the list with the records of a file (JSON lines, or compact when
+// isCompact). The list is created in the same format as the file. The file
+// is fully validated before the existing list is touched.
+bool QuarkDB::importList(String listName, String filePath, bool isCompact) {
+  return writeProcessor->importList(listName, filePath, isCompact) >= 0;
+}
+// Writes the records of a list to a file, as JSON lines or compact
+bool QuarkDB::exportList(String listName, String filePath, bool isCompact) {
+  return readProcessor->exportList(listName, filePath, isCompact) >= 0;
+}
+// Writes every list to one QuarkDB archive file
+bool QuarkDB::exportAll(String filePath) {
+  return readProcessor->exportAll(filePath) >= 0;
+}
+// Replaces every list with the contents of a QuarkDB archive file. The
+// archive is fully validated before any existing list is touched.
+bool QuarkDB::importAll(String filePath) {
+  return writeProcessor->importAll(filePath) >= 0;
 }
 // Gets total record count from the list
 int QuarkDB::getRecordCount(String listName) {
@@ -127,12 +153,6 @@ void QuarkDB::processSerialCommand() {
         Serial.println("ERROR:Invalid command. Add \"QUARKDB>\" at start");
       } else {
         Serial.println(this->commandParser->processCommand(str));
-        if (commandParser->getMaxRecords() != maxRecords) {
-          setMaxRecords(commandParser->getMaxRecords());
-        }
-        if (commandParser->getMaxRecordSize() != maxRecordSize) {
-          setMaxRecordSize(commandParser->getMaxRecordSize());
-        }
       }
     } else {
       Serial.println("ERROR:Invalid command. Empty command->" + str);
@@ -147,87 +167,12 @@ bool QuarkDB::removeRecords(String /*listName*/) {
 }
 
 // Removes all lists from the DB
-// TBD: not implemented yet, always returns false
 bool QuarkDB::removeAllLists() {
-  return false;
+  return writeProcessor->deleteAllLists();
 }
 
 // Returns DB statistics
 // TBD: not implemented yet, always returns nullptr
 JsonDocument * QuarkDB::getDBStat() {
   return nullptr;
-}
-
-// ------------------------------------------------------- cloud backup ----
-
-bool QuarkDB::enableSync(QuarkTransport* transport, const QuarkSyncConfig& config) {
-  return syncManager.enableSync(transport, config);
-}
-
-void QuarkDB::disableSync() {
-  syncManager.disableSync();
-}
-
-bool QuarkDB::isSyncEnabled() {
-  return syncManager.isSyncEnabled();
-}
-
-bool QuarkDB::enableListSync(String listName, QuarkListSyncOptions options) {
-  return syncManager.enableListSync(listName, options);
-}
-
-bool QuarkDB::disableListSync(String listName) {
-  return syncManager.disableListSync(listName);
-}
-
-bool QuarkDB::isListSyncEnabled(String listName) {
-  return syncManager.isListSyncEnabled(listName);
-}
-
-int QuarkDB::syncCloud() {
-  return syncManager.syncCloud();
-}
-
-static String payloadToString(const uint8_t* payload, unsigned int length) {
-  String text;
-  if (payload != nullptr) {
-    text.reserve(length);
-    for (unsigned int i = 0; i < length; i++) {
-      text += (char)payload[i];
-    }
-  }
-  return text;
-}
-
-bool QuarkDB::isQuarkDBMessage(const char* topic, String payload) {
-  return syncManager.isQuarkDBMessage(topic, payload);
-}
-
-// Convenience for PubSubClient callbacks, whose payload is not NUL terminated
-bool QuarkDB::isQuarkDBMessage(const char* topic, const uint8_t* payload, unsigned int length) {
-  return syncManager.isQuarkDBMessage(topic, payloadToString(payload, length));
-}
-
-bool QuarkDB::handleMessage(const char* topic, String payload) {
-  return syncManager.handleMessage(topic, payload);
-}
-
-// Convenience for PubSubClient callbacks, whose payload is not NUL terminated
-bool QuarkDB::handleMessage(const char* topic, const uint8_t* payload, unsigned int length) {
-  return syncManager.handleMessage(topic, payloadToString(payload, length));
-}
-
-int QuarkDB::restoreFromCloud(String listName) {
-  return syncManager.restoreFromCloud(listName);
-}
-
-bool QuarkDB::getSyncInfo(String listName, JsonDocument* info) {
-  return syncManager.getSyncInfo(listName, info);
-}
-
-bool QuarkDB::reportStatus() {
-  if (readProcessor == nullptr) {
-    return false;
-  }
-  return syncManager.reportStatus();
 }

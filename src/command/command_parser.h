@@ -34,27 +34,34 @@ class CommandParser {
     int chipSelect;
     int maxRecords;
     int maxRecordSize;
+    int maxListCount;
     String lastCommand;
     DBUtils* dbUtils; 
     DBReadProcessor* readProcessor;
     DBWriteProcessor* writeProcessor;
-    String preProcessCommand(String command);
     String preProcessListCommand(String listName,String command);
+    int parseArguments(String command, String* values, bool* quoted, int maxArguments);
+    String parseBoolArgument(String value, bool* result);
     String processGet(String listName , String filter);
     String processGetCount(String listName);
     String processAdd(String listName , String jsonString);
     String processDelete(String listName, String filter);
     String processSet(String listName , String updateCommand);
-    String processCreate(String listName);
+    String processCreate(String listName, bool isCompact);
     String processDelete(String listName);
+    String processCreateCommand(String command);
+    String processDeleteCommand(String command);
+    String processImportList(String command);
+    String processExportList(String command);
+    String processExportAll(String command);
+    String processImportAll(String command);
   public:
     CommandParser(byte mode);
     void init(DBReadProcessor* readProcessor , DBWriteProcessor* writeProcessor);
     String processCommand(String command);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);
-    int getMaxRecords() const;
-    int getMaxRecordSize() const;
+    void setMaxListCount(int maxListCount);
 };
 
 #endif
