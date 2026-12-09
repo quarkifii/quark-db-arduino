@@ -42,6 +42,7 @@ class DBUtils {
     String getListFileName(String listName);
     String getTempFileName(String listName);
     String getNewFileName(String listName);
+    String getCacheMarkerFileName(String listName);
     bool installNewFile(String listName);
     bool recoverList(String listName);
 };

@@ -37,8 +37,19 @@ DBWriteProcessor::DBWriteProcessor(byte fileMode) {
   this->fileMode = fileMode;
   this->maxRecords = __QUARKDB_MAX_RECORDS__;
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
+  this->cacheManager = NULL;
   dbUtils = new DBUtils();
   dbFilter = new DBFilterProcessor();
+}
+
+DBWriteProcessor::~DBWriteProcessor() {
+  delete dbFilter;
+  delete dbUtils;
+}
+
+// The memory copy of cached lists is kept in step with every write. Not owned.
+void DBWriteProcessor::setCacheManager(DBCacheManager* cacheManager) {
+  this->cacheManager = cacheManager;
 }
 // Create a list in the filesystem
 bool DBWriteProcessor::createList(String listName) {
@@ -59,6 +70,10 @@ bool DBWriteProcessor::createList(String listName) {
     return false;
   }
   file.close();
+  // A new list starts without cache; enableCachedList() turns it on
+  if (cacheManager != NULL) {
+    cacheManager->removeList(listName);
+  }
   return true;
 }
 
@@ -84,7 +99,16 @@ bool DBWriteProcessor::deleteList(String listName) {
   if(SPIFFS.exists(newFileName) && !SPIFFS.remove(newFileName)) {
     return false;
   }
-  return SPIFFS.remove(fileName);
+  // The memory copy cannot be trusted once the remove starts (the file may
+  // end up half erased); it is forgotten for good once the list is gone
+  if (cacheManager != NULL) {
+    cacheManager->invalidate(listName);
+  }
+  bool removed = SPIFFS.remove(fileName);
+  if (removed && cacheManager != NULL) {
+    cacheManager->removeList(listName);
+  }
+  return removed;
 }
 
 // Update records in the list
@@ -136,6 +160,9 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
   if (!SPIFFS.exists(fileName)) {
     return -1;
   }
+  // A cached list gets the records written to the new file staged in memory
+  // and swaps them in once the new file is installed
+  bool cached = cacheManager != NULL && cacheManager->ensureLoaded(listName);
   File dataFile = SPIFFS.open(fileName, "r");
   if (!dataFile) {
     Serial.println("Error opening file for reading");
@@ -146,6 +173,9 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
     Serial.println("Error opening file for writing");
     dataFile.close();
     return -1;
+  }
+  if (cached) {
+    cacheManager->beginRewrite(listName);
   }
   JsonObject root = filterDoc->as<JsonObject>();
   int matchCount = 0;
@@ -168,30 +198,43 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
       Serial.println(" updating object" + String(matchCount));
     }
     writeOk = tempFile.println(jsonString) == jsonString.length() + 2;
+    if (writeOk && cached) {
+      cacheManager->stageRecord(listName, jsonString);
+    }
   }
   dataFile.close();
   tempFile.close();
   if (!writeOk) {
     Serial.println("Error writing file ->" + tempFileName);
     SPIFFS.remove(tempFileName);
+    if (cached) cacheManager->abortRewrite(listName);
     return -1;
   }
   // Nothing changed, so skip the flash write
   if (matchCount == 0) {
     SPIFFS.remove(tempFileName);
+    if (cached) cacheManager->abortRewrite(listName);
     return 0;
   }
   // Marks the rewrite complete: from here a power loss rolls forward
   if (!SPIFFS.rename(tempFileName, dbUtils->getNewFileName(listName))) {
     Serial.println("Error writing file ->" + tempFileName);
     SPIFFS.remove(tempFileName);
+    if (cached) cacheManager->abortRewrite(listName);
     return -1;
   }
   if (!dbUtils->installNewFile(listName)) {
-    // The ".new" file is kept so recoverList() can install it later
+    // The ".new" file is kept so recoverList() can install it later. The
+    // memory copy is dropped as it no longer matches what the next access
+    // will install.
     Serial.println("Error replacing list ->" + listName);
+    if (cached) {
+      cacheManager->abortRewrite(listName);
+      cacheManager->invalidate(listName);
+    }
     return -1;
   }
+  if (cached) cacheManager->commitRewrite(listName);
   return matchCount;
 }
 
@@ -210,6 +253,9 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
   }
   String jsonString;
   serializeJson((*jsonObject), jsonString);
+  // Load the list into memory before the append so the new record is not
+  // counted twice; it is added to the memory copy once it is on file
+  bool cached = cacheManager != NULL && cacheManager->ensureLoaded(listName);
   // A power loss during an earlier append can leave a partial last line with
   // no newline. Terminate it so this record starts on its own line.
   bool needsNewline = false;
@@ -233,6 +279,14 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
   writeOk = writeOk && file.println(jsonString) == jsonString.length() + 2;
   Serial.println("writing record " +jsonString );
   file.close();
+  if (cached) {
+    if (writeOk) {
+      cacheManager->recordAdded(listName, jsonString, *jsonObject);
+    } else {
+      // The file may hold a partial line; reload from it on the next access
+      cacheManager->invalidate(listName);
+    }
+  }
   return writeOk;
 }
 

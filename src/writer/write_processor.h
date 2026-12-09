@@ -27,6 +27,7 @@
 #include <ArduinoJson.h>
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
+#include "../cache/cache_manager.h"
 
 class DBWriteProcessor {
   
@@ -38,11 +39,16 @@ class DBWriteProcessor {
     String databaseName;
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
+    DBCacheManager* cacheManager; 
     int updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson);
     int deleteFromJson(String listName, JsonDocument* filterDoc);
     int rewriteList(String listName, JsonDocument* filterDoc, const String* updateObjectJson);
   public:
     DBWriteProcessor(byte fileMode);
+    ~DBWriteProcessor();
+    DBWriteProcessor(const DBWriteProcessor&) = delete;
+    DBWriteProcessor& operator=(const DBWriteProcessor&) = delete;
+    void setCacheManager(DBCacheManager* cacheManager);
     bool createList(String listName);
     bool deleteList(String listName);
     int updateRecords(String listName , String selector,JsonObject* jsonObject);

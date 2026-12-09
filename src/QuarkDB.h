@@ -26,6 +26,7 @@
 #include "reader/read_processor.h"
 #include "writer/write_processor.h"
 #include "command/command_parser.h"
+#include "cache/cache_manager.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
@@ -40,8 +41,13 @@ class QuarkDB {
     DBReadProcessor* readProcessor;
     DBWriteProcessor* writeProcessor;
     CommandParser* commandParser;
+    DBCacheManager* cacheManager;
+    void release();
   public:
     QuarkDB();
+    ~QuarkDB();
+    QuarkDB(const QuarkDB&) = delete;
+    QuarkDB& operator=(const QuarkDB&) = delete;
     bool init(byte mode);
     bool createList(String listName);
     void processSerialCommand();
@@ -57,6 +63,18 @@ class QuarkDB {
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecordSize);       
     JsonDocument * getDBStat();
+    // Cached lists: records of an enabled list are kept in memory, within limits
+    bool enableCachedList(String listName);
+    bool disableCachedList(String listName);
+    bool isCachedListEnabled(String listName);
+    bool isListCached(String listName);
+    void setMaxCachedList(int maxCachedList);
+    void setMaxCacheRecordsSize(int maxCachedRecordsSize);
+    int getMaxCachedList();
+    int getMaxCacheRecordsSize();
+    int getCachedListCount();
+    int getCacheRecordsSize();
+    String getCacheStatus();
 };
 
 #endif

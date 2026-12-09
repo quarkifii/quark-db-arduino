@@ -34,6 +34,9 @@ class DBFilterProcessor {
     JsonVariant navigateJson(JsonVariant root, const char* path);
   public:
     DBFilterProcessor();
+    ~DBFilterProcessor();
+    DBFilterProcessor(const DBFilterProcessor&) = delete;
+    DBFilterProcessor& operator=(const DBFilterProcessor&) = delete;
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
 };
 

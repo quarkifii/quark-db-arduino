@@ -45,12 +45,18 @@ inline std::string newPath(const std::string& listName) {
   return "/__quarkdb__/" + listName + ".new";
 }
 
+// Marker file that persists "cache enabled" for a list across resets.
+inline std::string cachePath(const std::string& listName) {
+  return "/__quarkdb__/" + listName + ".cache";
+}
+
 // Resets the mocked SPIFFS and Serial and gives every test an initialised DB.
 class QuarkDBTest : public ::testing::Test {
  protected:
   void SetUp() override {
     SPIFFS.reset();
     Serial.reset();
+    ESP.reset();
     ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
   }
 

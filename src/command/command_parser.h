@@ -25,6 +25,7 @@
 #define QUARK_DB_COMMAND_PARSER_H
 #include "../reader/read_processor.h"
 #include "../writer/write_processor.h"
+#include "../cache/cache_manager.h"
 #include "../utils/db_utils.h"
 #include <Arduino.h>
 
@@ -38,7 +39,14 @@ class CommandParser {
     DBUtils* dbUtils; 
     DBReadProcessor* readProcessor;
     DBWriteProcessor* writeProcessor;
+    DBCacheManager* cacheManager;
     String preProcessCommand(String command);
+    String preProcessNumberCommand(String command);
+    String processEnableCache(String listName);
+    String processDisableCache(String listName);
+    String processSetMaxCachedList(String value);
+    String processSetMaxCacheRecordsSize(String value);
+    String cacheTag(String listName);
     String preProcessListCommand(String listName,String command);
     String processGet(String listName , String filter);
     String processGetCount(String listName);
@@ -49,7 +57,10 @@ class CommandParser {
     String processDelete(String listName);
   public:
     CommandParser(byte mode);
-    void init(DBReadProcessor* readProcessor , DBWriteProcessor* writeProcessor);
+    ~CommandParser();
+    CommandParser(const CommandParser&) = delete;
+    CommandParser& operator=(const CommandParser&) = delete;
+    void init(DBReadProcessor* readProcessor , DBWriteProcessor* writeProcessor, DBCacheManager* cacheManager = NULL);
     String processCommand(String command);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);  

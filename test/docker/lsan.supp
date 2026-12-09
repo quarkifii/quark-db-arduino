@@ -3,13 +3,8 @@
 # See LICENSE at the repository root for the full license text.
 
 # LeakSanitizer suppressions for known, by-design allocations in QuarkDB.
-# Each of these allocates its helper objects once with `new` and never frees
-# them (the classes have no destructors). On a device QuarkDB is a global
-# that lives forever, so this is harmless there. Anything not listed here
-# that leaks still fails the test run.
-# Remove an entry once the matching class gets a destructor.
-leak:QuarkDB::init
-leak:DBReadProcessor::DBReadProcessor
-leak:DBWriteProcessor::DBWriteProcessor
-leak:DBFilterProcessor::DBFilterProcessor
-leak:CommandParser::CommandParser
+# Currently empty: QuarkDB, DBReadProcessor, DBWriteProcessor,
+# DBFilterProcessor, CommandParser and DBCacheManager all free the helpers
+# they create, so every leak fails the test run.
+# Add an entry here (e.g. "leak:QuarkDB::init") only for an allocation that
+# is deliberately never freed.

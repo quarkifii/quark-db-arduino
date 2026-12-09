@@ -27,6 +27,7 @@
 #include <ArduinoJson.h>
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
+#include "../cache/cache_manager.h"
 
 class DBReadProcessor {
   private:
@@ -36,6 +37,7 @@ class DBReadProcessor {
     int maxRecordSize;
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
+    DBCacheManager* cacheManager; 
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
     int queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows);
     bool innerObjectParse(JsonPair kvx,JsonVariant jsonCheckObject);
@@ -43,6 +45,10 @@ class DBReadProcessor {
     String listNameFromPath(String path);
   public:
     DBReadProcessor(byte fileMode);
+    ~DBReadProcessor();
+    DBReadProcessor(const DBReadProcessor&) = delete;
+    DBReadProcessor& operator=(const DBReadProcessor&) = delete;
+    void setCacheManager(DBCacheManager* cacheManager);
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDoc , int limitRows);
     void setMaxRecords(int maxRecords);

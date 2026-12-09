@@ -62,6 +62,13 @@ String DBUtils::getNewFileName(String listName) {
   return "/__quarkdb__/" + listName + ".new";
 }
 
+// Empty marker file that records that the cache of a list is enabled, so the
+// setting survives a reset. Created by enableCachedList(), removed by
+// disableCachedList() and deleteList().
+String DBUtils::getCacheMarkerFileName(String listName) {
+  return "/__quarkdb__/" + listName + ".cache";
+}
+
 // Replaces the list file with the ".new" file. SPIFFS rename fails when the
 // target exists, so the list file is removed first.
 bool DBUtils::installNewFile(String listName) {

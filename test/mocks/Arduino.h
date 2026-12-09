@@ -238,6 +238,22 @@ class HardwareSerial : public Stream {
 
 extern HardwareSerial Serial;
 
+// ESP.getFreeHeap() double: tests lower the free heap with setFreeHeap().
+class EspClass {
+ public:
+  static constexpr uint32_t kDefaultFreeHeap = 1024 * 1024;
+  uint32_t getFreeHeap() const { return freeHeap_; }
+
+  // ---- test helpers ----
+  void setFreeHeap(uint32_t bytes) { freeHeap_ = bytes; }
+  void reset() { freeHeap_ = kDefaultFreeHeap; }
+
+ private:
+  uint32_t freeHeap_ = kDefaultFreeHeap;
+};
+
+extern EspClass ESP;
+
 inline void delay(unsigned long) {}
 unsigned long millis();
 inline void yield() {}

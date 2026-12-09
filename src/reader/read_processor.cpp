@@ -35,8 +35,19 @@ DBReadProcessor::DBReadProcessor(byte fileMode) {
   this->fileMode = fileMode;
   this->maxRecords = __QUARKDB_MAX_RECORDS__;
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
+  this->cacheManager = NULL;
   dbUtils = new DBUtils();
   dbFilter = new DBFilterProcessor();
+}
+
+DBReadProcessor::~DBReadProcessor() {
+  delete dbFilter;
+  delete dbUtils;
+}
+
+// Reads of lists held in the cache are served from memory. Not owned.
+void DBReadProcessor::setCacheManager(DBCacheManager* cacheManager) {
+  this->cacheManager = cacheManager;
 }
 
 //Get record count
@@ -63,6 +74,10 @@ int DBReadProcessor::queryJson(String listName, JsonDocument* filterDoc, JsonDoc
     return -1;
   }
   dbUtils->recoverList(listName);
+  JsonObject root = filterDoc->as<JsonObject>();
+  if (cacheManager != NULL && cacheManager->ensureLoaded(listName)) {
+    return cacheManager->getRecords(listName, root, resultDocument, limitRows);
+  }
   String fileName = dbUtils->getListFileName(listName);
   if (!SPIFFS.exists(fileName)) {
     return -1;
@@ -72,7 +87,6 @@ int DBReadProcessor::queryJson(String listName, JsonDocument* filterDoc, JsonDoc
     Serial.println("Error opening file for reading");
     return -1;
   }
-  JsonObject root = filterDoc->as<JsonObject>();
   String finalString = "[";
   int rowCount = 0;
   while (dataFile.available()) {
@@ -112,6 +126,9 @@ int DBReadProcessor::queryJsonCount(String listName) {
     return -1;
   }
   dbUtils->recoverList(listName);
+  if (cacheManager != NULL && cacheManager->ensureLoaded(listName)) {
+    return cacheManager->getRecordCount(listName);
+  }
   String fileName = dbUtils->getListFileName(listName);
   if (!SPIFFS.exists(fileName)) {
     return -1;

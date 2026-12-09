@@ -27,6 +27,7 @@
 #include <chrono>
 
 HardwareSerial Serial;
+EspClass ESP;
 fs::MockFS SPIFFS;
 
 unsigned long millis() {
