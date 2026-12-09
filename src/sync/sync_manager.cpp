@@ -634,13 +634,13 @@ bool DBSyncManager::sendStatusReport() {
   if (!transportConnected() || config.publishTopic.length() == 0) {
     return false;
   }
-  String names;
-  if (readProcessor != NULL) {
-    readProcessor->collectListNames(names);
+  std::vector<String> names;
+  if (dbUtils != NULL) {
+    dbUtils->listNames(&names);
   }
   size_t limit = payloadLimit();
   long chunk = 0;
-  unsigned int pos = 0;
+  size_t pos = 0;
   while (true) {
     unsigned long mid = newMid();
     String head = statusHeader(chunk, mid);
@@ -652,12 +652,10 @@ bool DBSyncManager::sendStatusReport() {
       return false;
     }
     String items;
-    while (pos < names.length()) {
-      int nl = names.indexOf('\n', pos);
-      unsigned int nextPos = nl < 0 ? names.length() : (unsigned int)nl + 1;
-      String listName = nl < 0 ? names.substring(pos) : names.substring(pos, (unsigned int)nl);
+    while (pos < names.size()) {
+      const String& listName = names[pos];
       if (listName.length() == 0) {
-        pos = nextPos;
+        pos++;
         continue;
       }
       String item = listStatusJson(listName);
@@ -673,9 +671,9 @@ bool DBSyncManager::sendStatusReport() {
         items += ",";
       }
       items += item;
-      pos = nextPos;
+      pos++;
     }
-    bool isLast = (pos >= names.length());
+    bool isLast = (pos >= names.size());
     String payload = head + (isLast ? ",\"last\":true" : ",\"last\":false") + meta + ",\"listConfig\":[" + items + "]}";
     if (!publishPayload(payload)) {
       return false;
