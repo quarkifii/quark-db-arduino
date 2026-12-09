@@ -20,12 +20,15 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Interface for command parser in CLI
+// Interface for command parser in CLI: the entry point that reads the
+// QUARKDB> command and hands it to the read or the write command parser
 #ifndef QUARK_DB_COMMAND_PARSER_H
 #define QUARK_DB_COMMAND_PARSER_H
 #include "../reader/read_processor.h"
 #include "../writer/write_processor.h"
 #include "../utils/db_utils.h"
+#include "reader/read_parser.h"
+#include "writer/write_parser.h"
 #include <Arduino.h>
 
 class CommandParser {
@@ -38,15 +41,10 @@ class CommandParser {
     DBUtils* dbUtils; 
     DBReadProcessor* readProcessor;
     DBWriteProcessor* writeProcessor;
-    String preProcessCommand(String command);
-    String preProcessListCommand(String listName,String command);
-    String processGet(String listName , String filter);
-    String processGetCount(String listName);
-    String processAdd(String listName , String jsonString);
-    String processDelete(String listName, String filter);
-    String processSet(String listName , String updateCommand);
-    String processCreate(String listName);
-    String processDelete(String listName);
+    ReadCommandParser* readParser;
+    WriteCommandParser* writeParser;
+    String processSetting(String mainRefCommand);
+    String processListCommand(String listName, String command, String coreCmd, String mainRefCommand);
   public:
     CommandParser(byte mode);
     void init(DBReadProcessor* readProcessor , DBWriteProcessor* writeProcessor);

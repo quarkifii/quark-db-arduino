@@ -20,54 +20,59 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-
-//CLI implementation
+//CLI implementation: entry point
 //Examples in serial interface
 //QUARKDB>db.create("test")
 //QUARKDB>db.test.add({"test" : 22})
 //QUARKDB>db.test.find({"test" : 22})
+//QUARKDB>db.test.find({"test" : 22}).aggregate("MAX" , "score")
+//QUARKDB>db.test.find({}).aggregate("AVG" , "score").groupBy("location")
 //QUARKDB>db.delete("test")
+// Read commands (find, count) are handled by reader/read_parser.cpp and
+// write commands (create, add, update, delete) by writer/write_parser.cpp
+#include "command_parser.h"
+#include "command_utils.h"
+#include "reader/read_parser.h"
+#include "writer/write_parser.h"
 #include "../reader/read_processor.h"
 #include "../writer/write_processor.h"
-#include "command_parser.h"
 #include "../utils/db_utils.h"
 #include <ArduinoJson.h>
-#include <SPI.h>
-#include <FS.h>
-#if defined (ESP32)
-#include <SPIFFS.h>
-#endif
 
 CommandParser::CommandParser(byte mode) {
-  this->fileMode = fileMode;
-  this->chipSelect = chipSelect;
+  this->fileMode = mode;
+  this->chipSelect = 0;
   this->maxRecords = __QUARKDB_MAX_RECORDS__;
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
+  this->readProcessor = NULL;
+  this->writeProcessor = NULL;
   dbUtils = new DBUtils();
+  readParser = new ReadCommandParser();
+  writeParser = new WriteCommandParser();
 }
 
 //Initialize
 void CommandParser::init(DBReadProcessor* readProcessor, DBWriteProcessor* writeProcessor) {
   this->readProcessor = readProcessor;
   this->writeProcessor = writeProcessor;
-}
-String sterilizeCommandPart(String tokStr) {
- String fullCommand = tokStr.substring(tokStr.indexOf("("));
- if(!fullCommand.startsWith("(") || fullCommand.lastIndexOf(")") != (int)fullCommand.length() - 1) {
-  return "ERROR:Use valid command";
- }
- return "";
-}
-String sterilizeCommandList(String tokStr , String mainRefCommand) {
- String error = sterilizeCommandPart(tokStr);
- if(error != "") {
-  return error;
- }
- String commandList = mainRefCommand.substring(mainRefCommand.indexOf("(") + 1, mainRefCommand.lastIndexOf(")"));
- commandList.trim();
- return commandList;
+  readParser->init(readProcessor);
+  writeParser->init(writeProcessor);
 }
 
+// set max_records=.. and set max_record_size=..
+String CommandParser::processSetting(String mainRefCommand) {
+  String value = mainRefCommand.substring(mainRefCommand.indexOf("=") + 1);
+  value.trim();
+  if (!dbUtils->isTokenDigit(value.c_str())) {
+    return "ERROR:Invalid value";
+  }
+  if (mainRefCommand.startsWith("set max_records=")) {
+    setMaxRecords(atoi(value.c_str()));
+  } else {
+    setMaxRecordSize(atoi(value.c_str()));
+  }
+  return " Successfully set";
+}
 
 //Process command to parse out different types of commands
 String CommandParser::processCommand(String cmd) {
@@ -75,27 +80,8 @@ String CommandParser::processCommand(String cmd) {
   String mainCommand = coreCmd.substring(0,coreCmd.indexOf("("));
   String mainRefCommand = String(coreCmd);
   mainRefCommand.trim();
-  if (mainRefCommand.startsWith("set max_records=")) {
-    String maxRecordsIn = mainRefCommand.substring(mainRefCommand.indexOf("=") + 1);
-    maxRecordsIn.trim();
-    if (dbUtils->isTokenDigit(maxRecordsIn.c_str())) {
-      int maxRecordsInt = atoi(maxRecordsIn.c_str());
-      this->maxRecords = maxRecordsInt;
-      return " Successfully set";
-    } else {
-      return "ERROR:Invalid value";
-    }
-  }
-  if (mainRefCommand.startsWith("set max_record_size=")) {
-    String maxRecordSizeIn = mainRefCommand.substring(mainRefCommand.indexOf("=") + 1);
-    maxRecordSizeIn.trim();
-    if (dbUtils->isTokenDigit(maxRecordSizeIn.c_str())) {
-      int maxRecordSizeInt = atoi(maxRecordSizeIn.c_str());
-      this->maxRecordSize = maxRecordSizeInt;
-      return " Successfully set";
-    } else {
-      return "ERROR:Invalid value";
-    }
+  if (mainRefCommand.startsWith("set max_records=") || mainRefCommand.startsWith("set max_record_size=")) {
+    return processSetting(mainRefCommand);
   }
   if (mainRefCommand.startsWith("show lists")) {
     return readProcessor->getListNames();
@@ -121,65 +107,20 @@ String CommandParser::processCommand(String cmd) {
     if (tokenCount == 1 && tokStr.length() == 0) {
       return "ERROR:Invalid command -> Empty db";
     }
-    if (tokenCount == 1 && dotCount == 1 && tokStr == "create") {
-      String fullCommand = sterilizeCommandPart(coreCmd);
+    if (tokenCount == 1 && dotCount == 1 && (tokStr == "create" || tokStr == "delete")) {
+      String fullCommand = CommandUtils::sterilizeCommandPart(coreCmd);
       if(fullCommand != "") return fullCommand;
-      String lName = preProcessCommand(coreCmd);
-      if (!lName.startsWith("ERROR:")) {
-        return processCreate(lName);
+      String lName = CommandUtils::preProcessCommand(coreCmd);
+      if (lName.startsWith("ERROR:")) {
+        return lName;
       }
-      return lName;
-    }
-    if (tokenCount == 1 && dotCount == 1 && tokStr == "delete") {
-      String fullCommand = sterilizeCommandPart(coreCmd);
-      if(fullCommand != "") return fullCommand;
-      String lName = preProcessCommand(coreCmd);
-      if (!lName.startsWith("ERROR:")) {
-        return processDelete(lName);
-      }
-      return lName;
+      return tokStr == "create" ? writeParser->processCreate(lName) : writeParser->processDeleteList(lName);
     }
     if (tokenCount == 1 && tokStr.length() > 0) {
       listName = tokStr;
     }
-    if (tokenCount == 2 && tokStr.length() > 0 && tokStr.startsWith("add", 0)) {
-      String commandList = sterilizeCommandList(coreCmd , mainRefCommand);
-      if (commandList.startsWith("ERROR:")) return commandList;
-      String json = preProcessListCommand(listName, commandList);
-      if (!json.startsWith("ERROR:")) {
-        return processAdd(listName, json);
-      }
-      return json;
-    }
-    if (tokenCount == 2 && tokStr.length() > 0 && tokStr.startsWith("find", 0)) {
-      String commandList = sterilizeCommandList(coreCmd , mainRefCommand);
-      if (commandList.startsWith("ERROR:")) return commandList;
-      String json = preProcessListCommand(listName, commandList);
-      if (!json.startsWith("ERROR:")) {
-        return processGet(listName, json);
-      }
-      return json;
-    }
-    if (tokenCount == 2 && tokStr.length() > 0 && tokStr.startsWith("count", 0)) {
-       return processGetCount(listName);
-    }
-    if (tokenCount == 2 && tokStr.length() > 0 && tokStr.startsWith("update", 0)) {
-      String commandList = sterilizeCommandList(coreCmd , mainRefCommand);
-      if (commandList.startsWith("ERROR:")) return commandList;
-      String json = preProcessListCommand(listName, commandList);
-      if (!json.startsWith("ERROR:")) {
-        return processSet(listName, json);
-      }
-      return json;
-    }
-    if (tokenCount == 2 && tokStr.length() > 0 && tokStr.startsWith("delete", 0)) {
-      String commandList = sterilizeCommandList(coreCmd , mainRefCommand);
-      if (commandList.startsWith("ERROR:")) return commandList;
-      String json = preProcessListCommand(listName, commandList);
-      if (!json.startsWith("ERROR:")) {
-        return processDelete(listName, json);
-      }
-      return json;
+    if (tokenCount == 2 && tokStr.length() > 0) {
+      return processListCommand(listName, tokStr, coreCmd, mainRefCommand);
     }
     tokenCount++;
     if (tokenCount == 3) {
@@ -190,150 +131,45 @@ String CommandParser::processCommand(String cmd) {
   return "Invalid Command -> " + cmd.substring(8);
 }
 
-// Preprocess command to create and delete list
-String CommandParser::preProcessCommand(String command) {
-  String listName = command.substring(command.indexOf("(") + 1, command.lastIndexOf(")"));
-  listName.trim();
-  if (!listName.startsWith("\"") || listName.lastIndexOf("\"") != (int)listName.length() - 1) {
-    return "ERROR:Enclose list name in double quotes(\")";
+// db.<list>.<command>(..): find and count go to the read parser, add, update
+// and delete to the write parser
+String CommandParser::processListCommand(String listName, String command, String coreCmd, String mainRefCommand) {
+  if (command.startsWith("find", 0)) {
+    return readParser->processFind(listName, mainRefCommand);
   }
-  String fList = listName.substring(listName.indexOf("\"") + 1, listName.lastIndexOf("\""));
-  fList.trim();
-  if (fList.length() == 0) {
-    return "ERROR:Empty List Name ->" + command;
+  if (command.startsWith("count", 0)) {
+    return readParser->processGetCount(listName);
   }
-  return fList;
+  bool isAdd = command.startsWith("add", 0);
+  bool isUpdate = command.startsWith("update", 0);
+  bool isDelete = command.startsWith("delete", 0);
+  if (!isAdd && !isUpdate && !isDelete) {
+    return "Invalid Command -> " + coreCmd;
+  }
+  String commandList = CommandUtils::sterilizeCommandList(coreCmd , mainRefCommand);
+  if (commandList.startsWith("ERROR:")) return commandList;
+  String json = CommandUtils::preProcessListCommand(commandList);
+  if (json.startsWith("ERROR:")) {
+    return json;
+  }
+  if (isAdd) {
+    return writeParser->processAdd(listName, json);
+  }
+  if (isUpdate) {
+    return writeParser->processUpdate(listName, json);
+  }
+  return writeParser->processDelete(listName, json);
 }
-
-// Preprocess command to perform list specific operations
-String CommandParser::preProcessListCommand(String listName, String commandList) {
-  if (!commandList.startsWith("{") || commandList.lastIndexOf("}") != (int)commandList.length() - 1) {
-    return "ERROR:Add valid json object with {}";
-  }
-  String json = commandList.substring(commandList.indexOf("{"), commandList.lastIndexOf("}")) + "}";
-  json.trim();
-  return json;
-}
-
-// Process list get from the db
-String CommandParser::processGet(String listName, String filter) {
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, filter);
-  if (error) {
-    return "ERROR: Invalid filter->" + filter;
-  }
-  int count = readProcessor->getRecordCount(listName);
-  if (count == -1) {
-    return "ERROR: Error reading list->" + listName;
-  }
-
-  JsonDocument resultDocument;
-  int total = readProcessor->getRecords(listName, filter, &resultDocument, maxRecords);
-  if (total == -1) {
-    return "ERROR: Could not read list";
-  }
-  serializeJsonPretty(resultDocument, Serial);
-  Serial.println("");
-  int resCount = total;
-  if(total > maxRecords) {
-     resCount = maxRecords;
-  }
-  return String(resCount) +"/" + String(total) + " Records Retrieved [max records set : " + String(maxRecords) + " bytes, max single record size set : " + String(maxRecordSize) + "bytes ]";
-}
-// Process list count from the db
-String CommandParser::processGetCount(String listName) {
-  int status = readProcessor->getRecordCount(listName);
-  if (status == -1) {
-    return "ERROR: Could not read list";
-  }
-  return "Total Count -> " + String(status) + " [max records set : " + String(maxRecords) + ", max single record size set : " + String(maxRecordSize) + " ]";
-}
-// Process list delete from the db
-String CommandParser::processDelete(String listName, String filter) {
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, filter);
-  if (error) {
-    return "ERROR: Invalid filter->" + filter;
-  }
-
-  int status = writeProcessor->deleteRecords(listName, filter);
-  if (status == -1) {
-    return "ERROR: Could not delete records";
-  }
-  return "Results Deleted Count [" + String(status) +   "]";
-}
-// Process list update in the db
-String CommandParser::processSet(String listName, String updateCommand) {
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, updateCommand);
-  if (error) {
-    return "ERROR: Invalid updateCommand. Please pass valid JSON string->" + updateCommand;
-  }
-
-  JsonObject filter = doc["filter"];
-  JsonObject updateObj = doc["updateObj"];
-  if(filter.isNull() || updateObj.isNull()) {
-    return "ERROR: Invalid updateCommand . Please pass filter and updateObj ->" + updateCommand;
-  }
-  String filterStr;
-  serializeJson(filter, filterStr);
-  int status = writeProcessor->updateRecords(listName, filterStr,&updateObj);
-  if (status == -1) {
-    return "ERROR: Could not update list";
-  }
-   return "Results Updated Count [" + String(status)  +  "]";
-}
-// Process list add element to the db
-String CommandParser::processAdd(String listName, String json) {
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, json);
-  if (error) {
-    return "ERROR: Invalid json->" + json;
-  }
-  JsonObject jsonObj = doc.as<JsonObject>();
-
-  bool status = writeProcessor->addRecord(listName, &jsonObj);
-  if (status) {
-    return "Successfully added to ->" + listName;
-  } else {
-    return "Failed to add into ->" + listName;
-  }
-}
-// Process list addition in the db
-String CommandParser::processCreate(String listName) {
-  listName.trim();
-  if (!dbUtils->validateListName(listName.c_str())) {
-    return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
-  }
-  bool status = writeProcessor->createList(listName);
-  if (status) {
-    return "Successfully created ->" + listName;
-  } else {
-    return "Failed to create ->" + listName;
-  }
-}
-// Process list deletion from the db
-String CommandParser::processDelete(String listName) {
-  listName.trim();
-  if (!dbUtils->validateListName(listName.c_str())) {
-    return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
-  }
-  bool status = writeProcessor->deleteList(listName);
-  if (status) {
-    return "Successfully deleted ->" + listName;
-  } else {
-    return "Failed to delete ->" + listName;
-  }
-}
-
 
 // Sets the max records shown by the CLI
 void CommandParser::setMaxRecords(int maxRecords) {
   this->maxRecords = maxRecords;
+  readParser->setMaxRecords(maxRecords);
 }
 
 // Sets the max record size shown by the CLI
 // TBD: value is reported but not enforced yet
 void CommandParser::setMaxRecordSize(int maxRecordSize) {
   this->maxRecordSize = maxRecordSize;
+  readParser->setMaxRecordSize(maxRecordSize);
 }

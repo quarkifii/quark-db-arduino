@@ -30,6 +30,8 @@
 #define QUARKDB_SPIFFS_FILE_TYPE  2
 // SPIFFS paths are at most 31 characters: "/__quarkdb__/" + name + ".jsonl"
 #define __QUARKDB_MAX_LIST_NAME_LEN__  12
+// Array indexes in json paths ("a[5]", "a.5") are limited to this many digits
+#define __QUARKDB_MAX_INDEX_DIGITS__  9
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -44,6 +46,7 @@ class DBUtils {
     String getNewFileName(String listName);
     bool installNewFile(String listName);
     bool recoverList(String listName);
+    JsonVariant navigateJsonPath(JsonVariant root, const char* path);
 };
 
 #endif

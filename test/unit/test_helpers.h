@@ -51,6 +51,7 @@ class QuarkDBTest : public ::testing::Test {
   void SetUp() override {
     SPIFFS.reset();
     Serial.reset();
+    ESP.reset();
     ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
   }
 

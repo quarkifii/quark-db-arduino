@@ -13,3 +13,5 @@ leak:DBReadProcessor::DBReadProcessor
 leak:DBWriteProcessor::DBWriteProcessor
 leak:DBFilterProcessor::DBFilterProcessor
 leak:CommandParser::CommandParser
+leak:ReadCommandParser::ReadCommandParser
+leak:WriteCommandParser::WriteCommandParser

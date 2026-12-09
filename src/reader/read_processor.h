@@ -27,6 +27,7 @@
 #include <ArduinoJson.h>
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
+#include "../aggregate/aggregate_processor.h"
 
 class DBReadProcessor {
   private:
@@ -36,15 +37,20 @@ class DBReadProcessor {
     int maxRecordSize;
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
+    DBAggregateProcessor* dbAggregate;
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
     int queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows);
     bool innerObjectParse(JsonPair kvx,JsonVariant jsonCheckObject);
     int queryJsonCount(String listName);
+    int queryAggregate(String listName, JsonDocument* filterDoc, String aggregateElement, String groupByElement, int aggregateType, DBAggregateGroups* groups);
+    bool parseAggregateRequest(String selector, String* aggregateElement, int aggregateType, JsonDocument* filterDoc);
     String listNameFromPath(String path);
   public:
     DBReadProcessor(byte fileMode);
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDoc , int limitRows);
+    int getAggregate(String listName, String selector, String element, int aggregateType, double* result);
+    int getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDoc);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);
     String getListNames();

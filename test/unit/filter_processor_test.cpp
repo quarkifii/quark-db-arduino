@@ -136,3 +136,20 @@ TEST(FilterProcessor, EleMatchObjectNeedsAllKeysInOneElement) {
   EXPECT_TRUE(matches(R"({"arr":{"$eleMatch":{"k":"w","n":2}}})", doc));
   EXPECT_FALSE(matches(R"({"arr":{"$eleMatch":{"k":"v","n":2}}})", doc));
 }
+
+TEST(FilterProcessor, BracketPathNavigation) {
+  EXPECT_TRUE(matches(R"({"a[1]":"y"})", R"({"a":["x","y"]})"));
+  EXPECT_TRUE(matches(R"({"a[1].k":3})", R"({"a":[{},{"k":3}]})"));
+  EXPECT_TRUE(matches(R"({"a[0].b[5].c.f":1})", R"({"a":[{"b":[0,0,0,0,0,{"c":{"f":1}}]}]})"));
+  EXPECT_TRUE(matches(R"({"a[0][1]":{"$gt":1}})", R"({"a":[[1,2]]})"));
+  EXPECT_FALSE(matches(R"({"a[5]":"y"})", R"({"a":["x","y"]})"));
+  EXPECT_FALSE(matches(R"({"a[x]":"y"})", R"({"a":["x","y"]})"));
+  EXPECT_FALSE(matches(R"({"a[1":"y"})", R"({"a":["x","y"]})"));
+  EXPECT_FALSE(matches(R"({"a[0]":1})", R"({"a":{"0":1}})"));   // brackets do not look up members
+}
+
+TEST(FilterProcessor, MalformedDotPathNeverMatches) {
+  EXPECT_FALSE(matches(R"({"a..b":1})", R"({"a":{"b":1}})"));
+  EXPECT_FALSE(matches(R"({".a":1})", R"({"a":1})"));
+  EXPECT_FALSE(matches(R"({"a.":1})", R"({"a":1})"));
+}

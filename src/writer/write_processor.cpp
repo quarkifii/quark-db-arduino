@@ -23,6 +23,7 @@
 //This is the implementation for all write operations
 #include "write_processor.h"
 #include "../utils/db_utils.h"
+#include "../utils/memory_utils.h"
 #include "../filter/filter_processor.h"
 #include <ArduinoJson.h>
 #include <SPI.h>
@@ -153,6 +154,13 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
   while (writeOk && dataFile.available()) {
     String jsonString = dataFile.readStringUntil('\n');
     jsonString.trim();
+    if (!DBMemoryUtils::hasRoomForRecord(jsonString)) {
+      // Abort before the list is touched: the ".tmp" file is discarded
+      dataFile.close();
+      tempFile.close();
+      SPIFFS.remove(tempFileName);
+      return -1;
+    }
     JsonDocument jsonLineDocument;
     DeserializationError error = deserializeJson(jsonLineDocument, jsonString);
     if(error || jsonString == "") {

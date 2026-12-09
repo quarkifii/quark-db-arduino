@@ -238,6 +238,28 @@ class HardwareSerial : public Stream {
 
 extern HardwareSerial Serial;
 
+// ESP core double: only the heap figures QuarkDB reads. Tests lower them to
+// simulate a board running out of memory.
+class EspClass {
+ public:
+  static constexpr uint32_t kDefaultFreeHeap = 40000;   // a typical idle ESP8266
+
+  uint32_t getFreeHeap() const { return freeHeap_; }
+  uint32_t getMaxFreeBlockSize() const { return maxBlock_; }   // ESP8266 name
+  uint32_t getMaxAllocHeap() const { return maxBlock_; }       // ESP32 name
+
+  // ---- test helpers ----
+  void setFreeHeap(uint32_t bytes) { freeHeap_ = bytes; maxBlock_ = bytes; }
+  void setMaxFreeBlock(uint32_t bytes) { maxBlock_ = bytes; }   // fragmented heap
+  void reset() { freeHeap_ = kDefaultFreeHeap; maxBlock_ = kDefaultFreeHeap; }
+
+ private:
+  uint32_t freeHeap_ = kDefaultFreeHeap;
+  uint32_t maxBlock_ = kDefaultFreeHeap;
+};
+
+extern EspClass ESP;
+
 inline void delay(unsigned long) {}
 unsigned long millis();
 inline void yield() {}

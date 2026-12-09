@@ -93,6 +93,35 @@ int QuarkDB::getRecords(String listName, String selector, JsonDocument* resultDo
 int QuarkDB::getRecords(String listName, String selector, JsonDocument* resultDocument , int limitRows) {
   return readProcessor->getRecords(listName, selector, resultDocument, limitRows);
 }
+// Aggregates the json path `element` (e.g. "age", "person.age",
+// "scores[0]") over the records matching the selector. aggregateType is
+// MAX (1), MIN (2), SUM (3), AVG (4) or COUNT (5). Records where the element
+// is missing, or not a number for MAX/MIN/SUM/AVG, are skipped.
+// Returns the value rounded to two decimals (23.1, 4.43), -1 on error or
+// when MAX/MIN/AVG have no record to aggregate. SUM and COUNT of no record
+// are 0.
+double QuarkDB::getAggregate(String listName, String selector, String element, int aggregateType) {
+  double result = 0;
+  int count = readProcessor->getAggregate(listName, selector, element, aggregateType, &result);
+  if (count < 0 || !DBAggregateProcessor::hasValue(aggregateType, count)) {
+    return -1;
+  }
+  return result;
+}
+// Same aggregate, also telling how many records were used: the value is
+// written to *result and the number of records that contributed is
+// returned, -1 on error. A return of 0 with MAX/MIN/AVG means there was
+// nothing to aggregate, and a value of -1 is then a real -1.
+int QuarkDB::getAggregate(String listName, String selector, String element, int aggregateType, double* result) {
+  return readProcessor->getAggregate(listName, selector, element, aggregateType, result);
+}
+// Aggregates `aggregateElement` separately for each distinct value of
+// `groupByElement`. The result document becomes {"BLR":43,"DEL":36.5}, one
+// member per group, each rounded to two decimals. Returns the number of
+// groups, -1 on error.
+int QuarkDB::getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDocument) {
+  return readProcessor->getAggregateByGroup(listName, selector, aggregateElement, groupByElement, aggregateType, resultDocument);
+}
 // Updates records as per the matching selector
 int QuarkDB::updateRecords(String listName, String selector, JsonObject document) {
   return writeProcessor->updateRecords(listName, selector,&document);

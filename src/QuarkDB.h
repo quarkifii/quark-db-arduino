@@ -26,6 +26,7 @@
 #include "reader/read_processor.h"
 #include "writer/write_processor.h"
 #include "command/command_parser.h"
+#include "aggregate/aggregate_processor.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
@@ -49,6 +50,9 @@ class QuarkDB {
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDocument);
     int getRecords(String listName, String selector, JsonDocument* resultDocument , int limitRows);
+    double getAggregate(String listName, String selector, String element, int aggregateType);
+    int getAggregate(String listName, String selector, String element, int aggregateType, double* result);
+    int getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDocument);
     int updateRecords(String listName , String selector,JsonObject document);
     int deleteRecords(String listName , String selector);
     bool addRecord(String listName, JsonObject document);

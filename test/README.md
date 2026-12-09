@@ -37,8 +37,8 @@ on the first:
 
 `docker/lsan.supp` suppresses only the library's known one-time allocations:
 the helpers created with `new` in `QuarkDB::init()` and in the
-`DBReadProcessor`, `DBWriteProcessor`, `DBFilterProcessor` and
-`CommandParser` constructors. These classes have no destructors. That's
+`DBReadProcessor`, `DBWriteProcessor`, `DBFilterProcessor`, `CommandParser`,
+`ReadCommandParser` and `WriteCommandParser` constructors. These classes have no destructors. That's
 harmless for a global `QuarkDB` on a device, but remove each entry once its
 class frees its helpers.
 
@@ -53,10 +53,10 @@ To use a different image or volume name, set `QUARKDB_TEST_IMAGE` or
 
 | Mock | Provides |
 |------|----------|
-| `mocks/Arduino.h` | `String` (Arduino semantics on top of `std::string`), `Print`, `Printable`, `Stream`, `byte`, `delay`, `millis`, and a `HardwareSerial Serial` double |
+| `mocks/Arduino.h` | `String` (Arduino semantics on top of `std::string`), `Print`, `Printable`, `Stream`, `byte`, `delay`, `millis`, a `HardwareSerial Serial` double and an `EspClass ESP` double with settable heap figures |
 | `mocks/FS.h` | `fs::File`, `fs::Dir` and an in-memory `SPIFFS` (`exists/open/remove/openDir`, ESP32 `open("/")` + `openNextFile`) |
 | `mocks/SPIFFS.h`, `mocks/SPI.h` | Thin shims so the ESP32 includes compile |
-| `mocks/mock_globals.cpp` | The single `Serial` and `SPIFFS` instances |
+| `mocks/mock_globals.cpp` | The single `Serial`, `SPIFFS` and `ESP` instances |
 
 ArduinoJson is built with `ARDUINOJSON_ENABLE_ARDUINO_STRING/PRINT/STREAM=1`
 so it works with the mock `String`/`Print` exactly as it does on a device.
@@ -79,20 +79,29 @@ SPIFFS.powerOn();                     // "reboot": flash keeps what was persiste
 SPIFFS.rename(from, to);              // SPIFFS rules: fails if `to` exists
 Serial.feed("QUARKDB>db.x.count()\n"); // drive processSerialCommand()
 Serial.output();                      // everything the library printed
+ESP.setFreeHeap(5000);                // board is low on heap (largest block too)
+ESP.setMaxFreeBlock(500);             // fragmented heap: total fine, no big block
+ESP.reset();                          // back to 40000 bytes free
 ```
 
 `unit/test_helpers.h` has the `QuarkDBTest` fixture: a fresh FS and an
 initialised `QuarkDB db` for every test, plus `add()`, `update()`,
-`seedPeople()` and `findNames()` helpers.
+`seedPeople()` and `findNames()` helpers. `seedPeople()` is also the data set
+behind the aggregate tests; its records are listed at the top of
+`unit/quarkdb_aggregate_test.cpp`.
 
 ## Layout
 
 | File | Covers |
 |------|--------|
 | `unit/quarkdb_crud_test.cpp` | Public API: init, create/delete list, add, count, find (all operators, dot paths, `$eleMatch`, limits), update, delete, FS failure paths, and an end-to-end flow |
-| `unit/filter_processor_test.cpp` | `DBFilterProcessor` matching rules in isolation |
-| `unit/command_parser_test.cpp` | The `QUARKDB>` serial CLI |
-| `unit/db_utils_test.cpp` | List-name and digit validation |
+| `unit/quarkdb_aggregate_test.cpp` | Public API: `getAggregate()` (value and `double*` forms) and `getAggregateByGroup()`: every type, selectors, json paths (`a.b`, `a[0]`, `a.0`), skipped records (missing, null, non-numeric, non-scalar group key), empty/no-match lists, two decimal rounding and single precision noise, large values, group ordering and value types, every error path |
+| `unit/aggregate_processor_test.cpp` | `DBAggregateProcessor` and `DBAggregateGroups` in isolation: type names, validity boundaries, `roundValue`/`isIntegral`/`formatNumber`, accumulation and grouping rules |
+| `unit/filter_processor_test.cpp` | `DBFilterProcessor` matching rules in isolation, including bracket paths |
+| `unit/command_parser_test.cpp` | The `QUARKDB>` serial CLI end to end: the `CommandParser` entry point dispatching to `ReadCommandParser` (find, count, the `find(..).aggregate(..).groupBy(..)` chain) and `WriteCommandParser` (create, add, update, delete), with every error message |
+| `unit/command_utils_test.cpp` | `CommandUtils` text helpers in isolation: command shape checks, list name / json extraction, `findClosingParen()` with strings and nesting, quoted argument splitting |
+| `unit/db_utils_test.cpp` | List-name and digit validation, `navigateJsonPath()` for every supported and malformed path form |
+| `unit/load_limits_test.cpp` | Load and resource limits: 2 KB documents and 300 records of max size, the heap headroom check (`DBMemoryUtils::hasHeapRoom()`) refusing large records, fragmented heaps and aggregate groups on every scanning operation, recovery once heap is back, and the 64 character json path limit in the API and CLI |
 | `unit/mock_fs_test.cpp` | Checks that the mock filesystem behaves correctly |
 | `unit/power_loss_test.cpp` | Crash safety: power cut while writing `.tmp`, before or during the remove of `.jsonl` (including a half-erased file), during recovery, and mid-append, plus recovery on every operation |
 
@@ -123,6 +132,41 @@ initialised `QuarkDB db` for every test, plus `add()`, `update()`,
   method that gets called fails the build.
 - **Update replaces.** `updateRecords()` replaces the whole document instead
   of merging fields. The tests treat this as intended behaviour.
-- **Not fixed yet:** the `CommandParser` constructor assigns `fileMode` and
-  `chipSelect` to themselves, and the classes never free the helpers they
-  create with `new` (see `docker/lsan.supp`).
+- **Aggregates.** `getAggregate()` streams the list once and never builds the
+  result array, so it is not limited by `setMaxRecords()`. Every value is
+  rounded to two decimals (`DBAggregateProcessor::roundValue()`), which also
+  removes the single precision noise float records produce when summed
+  (`126.0000019` becomes `126`). The value form returns `-1` both for errors
+  and for `MAX`, `MIN` and `AVG` with nothing to aggregate; the `double*` form
+  returns the number of contributing records instead, so `0` and `-1` are
+  distinguishable. `getAggregateByGroup()` keys groups by the group element's
+  json text (`"true"`, `"2.5"`), keeps first-seen order and stores whole
+  numbers as integers. ArduinoJson may keep numbers as `float`, so the tests
+  compare aggregate values with a `0.01` tolerance (`EXPECT_VALUE`) rather
+  than exactly; only values taken straight from the `double*` API, which are
+  exact two decimal doubles, are compared with `EXPECT_DOUBLE_EQ`. `DBAggregateGroups` is a small linked list freed by its destructor,
+  so it needs no `lsan.supp` entry; the `DBAggregateProcessor` created in the
+  `DBReadProcessor` constructor is covered by the existing entry.
+- **Heap headroom.** Every list scan (`getRecords`, `getRecordCount`,
+  `updateRecords`, `deleteRecords`, the aggregates) calls
+  `DBMemoryUtils::hasRoomForRecord()` before parsing a record, and
+  `DBAggregateGroups::add()` calls `DBMemoryUtils::hasHeapRoom()` before
+  creating a group (`src/utils/memory_utils.cpp`). Both read the mocked `ESP` heap figures and refuse (return `-1`,
+  print `ERROR: Not enough free memory ...`) when less than
+  `__QUARKDB_MIN_FREE_HEAP__` (4096) would remain or no free block is large
+  enough. The `QuarkDBTest` fixture resets `ESP` to 40000 bytes free, so the
+  checks pass unless a test lowers the heap on purpose. On a host build
+  without `ESP8266`/`ESP32` defined `hasHeapRoom()` always returns true.
+- **Json paths.** `DBUtils::navigateJsonPath()` is shared by filters and
+  aggregates. Aggregate and group by paths are limited to
+  `__QUARKDB_MAX_PATH_LEN__` (64) characters. Malformed paths (`a..b`, `.a`, `a.`, `a[`, `a[x]`, `a[-1]`) and
+  indexes longer than 9 digits match nothing instead of erroring.
+- **Not fixed yet:** the classes never free the helpers they create with
+  `new` (see `docker/lsan.supp`).
+- **Source layout.** `src/command/command_parser.cpp` is only the `QUARKDB>`
+  entry point: it recognises the command and hands it to
+  `command/reader/read_parser.cpp` (find, count, aggregates) or
+  `command/writer/write_parser.cpp` (create, add, update, delete), with the
+  text helpers both need in `command/command_utils.cpp`. Likewise
+  `utils/db_utils.cpp` holds names, files and json paths while
+  `utils/memory_utils.cpp` holds the heap headroom and input size limits.

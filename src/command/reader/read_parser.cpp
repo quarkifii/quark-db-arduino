@@ -1,0 +1,192 @@
+// The MIT License (MIT)
+//
+// Copyright (c) 2024 Quarkifi Technologies Pvt Ltd
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// Read command implementation
+// QUARKDB>db.test.find({"test" : 22})
+// QUARKDB>db.test.find({"test" : 22}).aggregate("MAX" , "score")
+// QUARKDB>db.test.find({}).aggregate("AVG" , "score").groupBy("location")
+// QUARKDB>db.test.count()
+#include "read_parser.h"
+#include "../command_utils.h"
+#include "../../reader/read_processor.h"
+#include "../../aggregate/aggregate_processor.h"
+#include "../../utils/db_utils.h"
+#include "../../utils/memory_utils.h"
+#include <ArduinoJson.h>
+
+ReadCommandParser::ReadCommandParser() {
+  this->maxRecords = __QUARKDB_MAX_RECORDS__;
+  this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
+  this->readProcessor = NULL;
+}
+
+void ReadCommandParser::init(DBReadProcessor* readProcessor) {
+  this->readProcessor = readProcessor;
+}
+
+// Process find(filter) with its optional .aggregate(..).groupBy(..) chain
+String ReadCommandParser::processFind(String listName, String command) {
+  String fullCommand = CommandUtils::sterilizeCommandPart(command);
+  if (fullCommand != "") return fullCommand;
+  int open = command.indexOf("(");
+  int close = CommandUtils::findClosingParen(command, open);
+  if (close < 0) {
+    return "ERROR:Use valid command";
+  }
+  String commandList = command.substring(open + 1, close);
+  commandList.trim();
+  String json = CommandUtils::preProcessListCommand(commandList);
+  if (json.startsWith("ERROR:")) {
+    return json;
+  }
+  String chain = command.substring(close + 1);
+  chain.trim();
+  if (chain.length() == 0) {
+    return processGet(listName, json);
+  }
+  return processAggregateChain(listName, json, chain);
+}
+// Parses .aggregate("MAX" , "age") optionally followed by .groupBy("location")
+String ReadCommandParser::processAggregateChain(String listName, String filter, String chain) {
+  const String aggregateUsage = "aggregate(\"MAX|MIN|SUM|AVG|COUNT\" , \"element\")";
+  const String groupByUsage = "groupBy(\"element\")";
+  if (!chain.startsWith(".aggregate")) {
+    return "ERROR:Only ." + aggregateUsage + " can follow find(..) ->" + chain;
+  }
+  String rest = chain.substring(String(".aggregate").length());
+  rest.trim();
+  String aggregateArgs[2];
+  int end = CommandUtils::parseQuotedCall(rest, aggregateArgs, 2);
+  if (end < 0) {
+    return "ERROR:Use " + aggregateUsage;
+  }
+  int aggregateType = DBAggregateProcessor::typeFromName(aggregateArgs[0]);
+  if (aggregateType < 0) {
+    return "ERROR:Invalid aggregate type ->" + aggregateArgs[0] + ". Use MAX, MIN, SUM, AVG or COUNT";
+  }
+  String element = aggregateArgs[1];
+  element.trim();
+  if (element.length() == 0) {
+    return "ERROR:Empty aggregate element. Use " + aggregateUsage;
+  }
+  if (!DBMemoryUtils::validateJsonPath(element)) {
+    return "ERROR:Aggregate element longer than " + String(__QUARKDB_MAX_PATH_LEN__) + " characters";
+  }
+  rest = rest.substring(end);
+  rest.trim();
+  if (rest.length() == 0) {
+    return processAggregate(listName, filter, element, aggregateType);
+  }
+  if (!rest.startsWith(".groupBy")) {
+    return "ERROR:Only ." + groupByUsage + " can follow aggregate(..) ->" + rest;
+  }
+  rest = rest.substring(String(".groupBy").length());
+  rest.trim();
+  String groupByArgs[1];
+  end = CommandUtils::parseQuotedCall(rest, groupByArgs, 1);
+  if (end < 0) {
+    return "ERROR:Use " + groupByUsage;
+  }
+  String groupByElement = groupByArgs[0];
+  groupByElement.trim();
+  if (groupByElement.length() == 0) {
+    return "ERROR:Empty group by element. Use " + groupByUsage;
+  }
+  if (!DBMemoryUtils::validateJsonPath(groupByElement)) {
+    return "ERROR:Group by element longer than " + String(__QUARKDB_MAX_PATH_LEN__) + " characters";
+  }
+  rest = rest.substring(end);
+  rest.trim();
+  if (rest.length() > 0) {
+    return "ERROR:Nothing can follow groupBy(..) ->" + rest;
+  }
+  return processAggregateByGroup(listName, filter, element, groupByElement, aggregateType);
+}
+// Process aggregate over the matching records, prints just the value
+String ReadCommandParser::processAggregate(String listName, String filter, String element, int aggregateType) {
+  double value = 0;
+  int count = readProcessor->getAggregate(listName, filter, element, aggregateType, &value);
+  if (count == -1) {
+    return "ERROR: Error reading list->" + listName + " (see messages above)";
+  }
+  if (!DBAggregateProcessor::hasValue(aggregateType, count)) {
+    return "No matching record with numeric element ->" + element;
+  }
+  return DBAggregateProcessor::formatNumber(value);
+}
+// Process aggregate per group, prints [{"group" : value , ...}]
+String ReadCommandParser::processAggregateByGroup(String listName, String filter, String element, String groupByElement, int aggregateType) {
+  JsonDocument resultDocument;
+  int groupCount = readProcessor->getAggregateByGroup(listName, filter, element, groupByElement, aggregateType, &resultDocument);
+  if (groupCount == -1) {
+    return "ERROR: Error reading list->" + listName + " (see messages above)";
+  }
+  JsonDocument outputDocument;
+  JsonArray output = outputDocument.to<JsonArray>();
+  output.add(resultDocument.as<JsonObject>());
+  String outputString;
+  serializeJsonPretty(outputDocument, outputString);
+  return outputString;
+}
+// Process list get from the db
+String ReadCommandParser::processGet(String listName, String filter) {
+  JsonDocument doc;
+  DeserializationError error = deserializeJson(doc, filter);
+  if (error) {
+    return "ERROR: Invalid filter->" + filter;
+  }
+  int count = readProcessor->getRecordCount(listName);
+  if (count == -1) {
+    return "ERROR: Error reading list->" + listName;
+  }
+
+  JsonDocument resultDocument;
+  int total = readProcessor->getRecords(listName, filter, &resultDocument, maxRecords);
+  if (total == -1) {
+    return "ERROR: Could not read list";
+  }
+  serializeJsonPretty(resultDocument, Serial);
+  Serial.println("");
+  int resCount = total;
+  if(total > maxRecords) {
+     resCount = maxRecords;
+  }
+  return String(resCount) +"/" + String(total) + " Records Retrieved [max records set : " + String(maxRecords) + " bytes, max single record size set : " + String(maxRecordSize) + "bytes ]";
+}
+// Process list count from the db
+String ReadCommandParser::processGetCount(String listName) {
+  int status = readProcessor->getRecordCount(listName);
+  if (status == -1) {
+    return "ERROR: Could not read list";
+  }
+  return "Total Count -> " + String(status) + " [max records set : " + String(maxRecords) + ", max single record size set : " + String(maxRecordSize) + " ]";
+}
+
+// Sets the max records shown by find
+void ReadCommandParser::setMaxRecords(int maxRecords) {
+  this->maxRecords = maxRecords;
+}
+
+// Sets the max record size reported by find and count
+void ReadCommandParser::setMaxRecordSize(int maxRecordSize) {
+  this->maxRecordSize = maxRecordSize;
+}
