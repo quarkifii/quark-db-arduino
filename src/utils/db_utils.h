@@ -30,6 +30,16 @@
 #define QUARKDB_SPIFFS_FILE_TYPE  2
 // SPIFFS paths are at most 31 characters: "/__quarkdb__/" + name + ".jsonl"
 #define __QUARKDB_MAX_LIST_NAME_LEN__  12
+// Root level key holding the record timestamp (epoch milliseconds) in a
+// timestamp enabled list
+#define __QUARKDB_TS_KEY__  "_ts"
+// Largest accepted "_ts" value: 2^53 - 1, the largest integer JSON tooling
+// (JavaScript, doubles) represents exactly. Far beyond any epoch millisecond.
+#define __QUARKDB_TS_MAX_VALUE__  9007199254740991LL
+// Exclusive range bounds that include every valid "_ts", for
+// QuarkDB::getRecords(list, selector, start, end, ascending, doc)
+#define QUARKDB_TS_OPEN_START  (-1LL)
+#define QUARKDB_TS_OPEN_END  (__QUARKDB_TS_MAX_VALUE__ + 1)
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -42,8 +52,17 @@ class DBUtils {
     String getListFileName(String listName);
     String getTempFileName(String listName);
     String getNewFileName(String listName);
+    String getTimestampMarkerFileName(String listName);
+    bool isTimestampList(String listName);
+    bool readTimestampState(String listName, int* count, long long* lastTimestamp, size_t* fileSize);
+    bool writeTimestampState(String listName, int count, long long lastTimestamp, size_t fileSize);
+    bool clearTimestampState(String listName);
     bool installNewFile(String listName);
     bool recoverList(String listName);
+    bool getTimestamp(JsonVariantConst value, long long* timestamp);
+    bool getLineTimestamp(const String& jsonLine, long long* timestamp);
+    void serializeTimestampRecord(JsonObject document, long long timestamp, String& out);
+    bool parseTimestampText(const char* text, long long* timestamp);
 };
 
 #endif

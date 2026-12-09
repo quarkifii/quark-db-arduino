@@ -20,13 +20,19 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//This is the interface for all write operations
+// Interface for all write operations. Creates and deletes lists, resolves a
+// list (name, recovery, kind) and hands record writes over to the writer of
+// that kind: DBPlainListWriter or DBTimestampListWriter.
 #ifndef QUARK_DB_WRITE_H
 #define QUARK_DB_WRITE_H
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
+#include "../reader/list_reader.h"
+#include "../reader/timestamp_list_reader.h"
+#include "list_writer.h"
+#include "timestamp_list_writer.h"
 
 class DBWriteProcessor {
   
@@ -38,16 +44,17 @@ class DBWriteProcessor {
     String databaseName;
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
-    int updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson);
-    int deleteFromJson(String listName, JsonDocument* filterDoc);
-    int rewriteList(String listName, JsonDocument* filterDoc, const String* updateObjectJson);
+    DBPlainListWriter* plainWriter;
+    DBTimestampListWriter* timestampWriter;
+    DBListWriter* resolveList(String* listName);
   public:
     DBWriteProcessor(byte fileMode);
-    bool createList(String listName);
+    bool createList(String listName, bool isTimestamp = false);
     bool deleteList(String listName);
     int updateRecords(String listName , String selector,JsonObject* jsonObject);
     int deleteRecords(String listName , String selector);
     bool addRecord(String listName, JsonObject* jsonObject);
+    int addRecords(String listName, JsonArray documents);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);          
 };

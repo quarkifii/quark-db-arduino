@@ -136,3 +136,29 @@ TEST(FilterProcessor, EleMatchObjectNeedsAllKeysInOneElement) {
   EXPECT_TRUE(matches(R"({"arr":{"$eleMatch":{"k":"w","n":2}}})", doc));
   EXPECT_FALSE(matches(R"({"arr":{"$eleMatch":{"k":"v","n":2}}})", doc));
 }
+
+TEST(FilterProcessor, LargeIntegersCompareExactly) {
+  // Epoch millisecond timestamps 1 ms apart must not be confused (float
+  // only resolves ~131 ms at this magnitude)
+  EXPECT_TRUE(matches(R"({"_ts":1793640967001})", R"({"_ts":1793640967001})"));
+  EXPECT_FALSE(matches(R"({"_ts":1793640967001})", R"({"_ts":1793640967000})"));
+  EXPECT_FALSE(matches(R"({"_ts":{"$eq":1793640967001}})", R"({"_ts":1793640967000})"));
+  EXPECT_TRUE(matches(R"({"_ts":{"$gt":1793640967000}})", R"({"_ts":1793640967001})"));
+  EXPECT_FALSE(matches(R"({"_ts":{"$gt":1793640967000}})", R"({"_ts":1793640967000})"));
+  EXPECT_TRUE(matches(R"({"_ts":{"$lt":1793640967001}})", R"({"_ts":1793640967000})"));
+  EXPECT_FALSE(matches(R"({"_ts":{"$lt":1793640967001}})", R"({"_ts":1793640967001})"));
+  EXPECT_TRUE(matches(R"({"_ts":{"$gte":1793640967001}})", R"({"_ts":1793640967001})"));
+  EXPECT_FALSE(matches(R"({"_ts":{"$gte":1793640967001}})", R"({"_ts":1793640967000})"));
+  EXPECT_TRUE(matches(R"({"_ts":{"$lte":1793640967000}})", R"({"_ts":1793640967000})"));
+  EXPECT_FALSE(matches(R"({"_ts":{"$lte":1793640967000}})", R"({"_ts":1793640967001})"));
+  EXPECT_TRUE(matches(R"({"_ts":{"$gt":1793640967000,"$lt":1793640967002}})", R"({"_ts":1793640967001})"));
+  EXPECT_TRUE(matches(R"({"_ts":{"$eleMatch":{"$eq":1793640967001}}})", R"({"_ts":[1793640967000,1793640967001]})"));
+  EXPECT_FALSE(matches(R"({"_ts":{"$eleMatch":{"$eq":1793640967002}}})", R"({"_ts":[1793640967000,1793640967001]})"));
+}
+
+TEST(FilterProcessor, SmallFloatsStillCompareAsBefore) {
+  EXPECT_TRUE(matches(R"({"temp":23.4})", R"({"temp":23.4})"));
+  EXPECT_FALSE(matches(R"({"temp":23.4})", R"({"temp":23.41})"));
+  EXPECT_TRUE(matches(R"({"temp":{"$gte":25.8}})", R"({"temp":25.8})"));
+  EXPECT_FALSE(matches(R"({"temp":{"$gt":25.8}})", R"({"temp":25.8})"));
+}

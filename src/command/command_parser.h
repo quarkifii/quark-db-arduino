@@ -39,14 +39,19 @@ class CommandParser {
     DBReadProcessor* readProcessor;
     DBWriteProcessor* writeProcessor;
     String preProcessCommand(String command);
+    String preProcessCreateCommand(String command, bool* isTimestamp);
     String preProcessListCommand(String listName,String command);
+    String preProcessFindCommand(String command, String* filter, bool* hasRange, long long* startTime, long long* endTime, bool* ascending);
+    bool splitCall(const String& text, String* inner, String* rest);
     String processGet(String listName , String filter);
+    String processGetRange(String listName , String filter, long long startTime, long long endTime, bool ascending);
     String processGetCount(String listName);
     String processAdd(String listName , String jsonString);
     String processDelete(String listName, String filter);
     String processSet(String listName , String updateCommand);
-    String processCreate(String listName);
+    String processCreate(String listName, bool isTimestamp);
     String processDelete(String listName);
+    String recordsRetrievedMessage(int total);
   public:
     CommandParser(byte mode);
     void init(DBReadProcessor* readProcessor , DBWriteProcessor* writeProcessor);

@@ -48,16 +48,14 @@ class File : public Stream {
     if (!readable()) return 0;
     return static_cast<int>(content_->size() - pos_);
   }
-  int read() override {
-    if (!readable() || pos_ >= content_->size()) return -1;
-    return static_cast<unsigned char>((*content_)[pos_++]);
-  }
+  inline int read() override;
   int peek() override {
     if (!readable() || pos_ >= content_->size()) return -1;
     return static_cast<unsigned char>((*content_)[pos_]);
   }
   void flush() {}
   size_t size() const { return content_ ? content_->size() : 0; }
+  size_t position() const { return pos_; }
   bool seek(uint32_t pos) {
     if (!content_ || pos > content_->size()) return false;
     pos_ = pos;
@@ -193,6 +191,7 @@ class MockFS {
   // ---- test helpers ----
   void reset() {
     files_.clear();
+    bytesRead_.clear();
     failModes_.clear();
     powerLossModes_.clear();
     removePowerLoss_ = RemovePowerLoss::None;
@@ -234,6 +233,14 @@ class MockFS {
     for (auto& kv : files_) v.push_back(kv.first);
     return v;
   }
+  // Bytes read from a file since reset()/resetStats(), to check how much a
+  // DB operation actually reads
+  size_t bytesRead(const std::string& path) const {
+    auto it = bytesRead_.find(path);
+    return it == bytesRead_.end() ? 0 : it->second;
+  }
+  void resetStats() { bytesRead_.clear(); }
+  void countRead(const std::string& path) { bytesRead_[path]++; }
 
  private:
   bool isDirectoryPath(const std::string& p) const {
@@ -252,6 +259,7 @@ class MockFS {
   }
 
   std::map<std::string, std::shared_ptr<std::string>> files_;
+  std::map<std::string, size_t> bytesRead_;
   std::set<std::string> failModes_;
   std::set<std::string> powerLossModes_;
   enum class RemovePowerLoss { None, Before, Partial };
@@ -261,6 +269,12 @@ class MockFS {
   bool mounted_ = false;
   int beginCalls_ = 0;
 };
+
+inline int File::read() {
+  if (!readable() || pos_ >= content_->size()) return -1;
+  if (fs_) fs_->countRead(path_);
+  return static_cast<unsigned char>((*content_)[pos_++]);
+}
 
 inline size_t File::write(uint8_t c) {
   if (!writable() || (fs_ && fs_->poweredOff())) return 0;

@@ -37,125 +37,101 @@ DBReadProcessor::DBReadProcessor(byte fileMode) {
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
   dbUtils = new DBUtils();
   dbFilter = new DBFilterProcessor();
+  plainReader = new DBPlainListReader(dbUtils, dbFilter);
+  timestampReader = new DBTimestampListReader(dbUtils, dbFilter);
+}
+
+// Checks the list name, recovers an interrupted rewrite and picks the reader
+// for the kind of the list. NULL when the name is invalid or the list does
+// not exist.
+DBListReader* DBReadProcessor::resolveList(String* listName, bool* isTimestamp) {
+  listName->trim();
+  if (!dbUtils->validateListName(listName->c_str())) {
+    return NULL;
+  }
+  dbUtils->recoverList(*listName);
+  if (!SPIFFS.exists(dbUtils->getListFileName(*listName))) {
+    return NULL;
+  }
+  *isTimestamp = dbUtils->isTimestampList(*listName);
+  if (*isTimestamp) {
+    return timestampReader;
+  }
+  return plainReader;
 }
 
 //Get record count
 int DBReadProcessor::getRecordCount(String listName) {
-  return this->queryJsonCount(listName);
+  bool isTimestamp = false;
+  DBListReader* reader = resolveList(&listName, &isTimestamp);
+  if (reader == NULL) {
+    return -1;
+  }
+  return reader->countRecords(listName, NULL);
 }
 
-//Get records in json Array
-int DBReadProcessor::getRecords(String listName, String filter, JsonDocument* resultDoc, int limitRows) {
+//Get records in json Array. A timestamp list returns them in ascending
+//"_ts" order, any other list in insertion order.
+int DBReadProcessor::getRecords(String listName, String selector, JsonDocument* resultDoc, int limitRows) {
   JsonDocument filterDoc;
-  DeserializationError error = deserializeJson(filterDoc, filter);
-  if (error) {
-    Serial.println("ERROR: Invalid filter->" + filter);
+  if (deserializeJson(filterDoc, selector)) {
+    Serial.println("ERROR: Invalid filter->" + selector);
     return -1;
   }
-  return this->queryJson(listName, &filterDoc, resultDoc , limitRows);
+  bool isTimestamp = false;
+  DBListReader* reader = resolveList(&listName, &isTimestamp);
+  if (reader == NULL) {
+    return -1;
+  }
+  return reader->getRecords(listName, filterDoc.as<JsonObject>(), resultDoc, limitRows);
 }
 
-
-//Get records in json Array
-int DBReadProcessor::queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows) {
-  listName.trim();
-  if (!dbUtils->validateListName(listName.c_str())) {
+//Get records of a timestamp list whose "_ts" lies strictly between
+//startTime and endTime, ordered by "_ts" ascending or descending.
+//Fails (-1) on a list that is not timestamp enabled.
+int DBReadProcessor::getRecordsInRange(String listName, String selector, long long startTime, long long endTime,
+                                       bool ascending, JsonDocument* resultDoc, int limitRows) {
+  JsonDocument filterDoc;
+  if (deserializeJson(filterDoc, selector)) {
+    Serial.println("ERROR: Invalid filter->" + selector);
     return -1;
   }
-  dbUtils->recoverList(listName);
-  String fileName = dbUtils->getListFileName(listName);
-  if (!SPIFFS.exists(fileName)) {
+  bool isTimestamp = false;
+  if (resolveList(&listName, &isTimestamp) == NULL) {
     return -1;
   }
-  File dataFile = SPIFFS.open(fileName, "r");
-  if (!dataFile) {
-    Serial.println("Error opening file for reading");
+  if (!isTimestamp) {
+    Serial.println("ERROR: Not a timestamp list ->" + listName);
     return -1;
   }
-  JsonObject root = filterDoc->as<JsonObject>();
-  String finalString = "[";
-  int rowCount = 0;
-  while (dataFile.available()) {
-    String jsonString = dataFile.readStringUntil('\n');
-    jsonString.trim();
-    JsonDocument jsonLineDocument;
-    DeserializationError error = deserializeJson(jsonLineDocument, jsonString);
-    if(error || jsonString == "") {
-      continue;
-    }
-    bool mismatch = dbFilter->filterParse(root, jsonLineDocument, false);
-    if (mismatch) {
-      continue;
-    } else if(++rowCount <= limitRows) {
-      if (finalString == "[") {
-        finalString = finalString + jsonString;
-      } else {
-        finalString = finalString + "\n," + jsonString;
-      }
-    }
-  }
-  dataFile.close();
-  finalString = finalString + "]";
-  DeserializationError err = deserializeJson(*resultDocument, finalString);
-  if (err) {
-    Serial.println("Not enough size or incorrect json document");
-    return -1;
-  }
-
-  return rowCount;
+  return timestampReader->getRecordsInRange(listName, filterDoc.as<JsonObject>(), startTime, endTime, ascending, resultDoc, limitRows);
 }
 
-//Query count
-int DBReadProcessor::queryJsonCount(String listName) {
-  listName.trim();
-  if (!dbUtils->validateListName(listName.c_str())) {
-    return -1;
-  }
-  dbUtils->recoverList(listName);
-  String fileName = dbUtils->getListFileName(listName);
-  if (!SPIFFS.exists(fileName)) {
-    return -1;
-  }
-  File dataFile = SPIFFS.open(fileName, "r");
-  if (!dataFile) {
-    Serial.println("Error opening file for reading");
-    return -1;
-  }
-  int rowCount = 0;
-  while (dataFile.available()) {
-    String jsonString = dataFile.readStringUntil('\n');
-    jsonString.trim();
-    if(jsonString == "") {
-      continue;
-    }
-    // Count only complete records so the count matches getRecords()
-    JsonDocument jsonLineDocument;
-    if (deserializeJson(jsonLineDocument, jsonString)) {
-      continue;
-    }
-    rowCount++;
-  }
-  dataFile.close();
-
-  return rowCount;
+//True when the list exists and is timestamp enabled
+bool DBReadProcessor::isTimestampList(String listName) {
+  bool isTimestamp = false;
+  return resolveList(&listName, &isTimestamp) != NULL && isTimestamp;
 }
 
 // List name for a file in the DB folder, or "" if the file is not a list.
 // A ".new" file without its list file is a list whose rewrite was
 // interrupted mid-swap; it is still listed and gets installed on its next
-// access. ".tmp" files are incomplete and never listed.
+// access. ".tmp" files are incomplete and never listed, and ".ts" marker
+// files only tag their list, which is listed with a "(timestamp)" suffix.
 String DBReadProcessor::listNameFromPath(String path) {
   if (!path.startsWith("/__quarkdb__/")) {
     return "";
   }
   String name = path.substring(path.lastIndexOf("/") + 1, path.lastIndexOf("."));
-  if (path.endsWith(".jsonl")) {
-    return name;
+  bool isList = path.endsWith(".jsonl") ||
+                (path.endsWith(".new") && !SPIFFS.exists(dbUtils->getListFileName(name)));
+  if (!isList) {
+    return "";
   }
-  if (path.endsWith(".new") && !SPIFFS.exists(dbUtils->getListFileName(name))) {
-    return name;
+  if (dbUtils->isTimestampList(name)) {
+    return name + " (timestamp)";
   }
-  return "";
+  return name;
 }
 
 String DBReadProcessor::getListNames() {

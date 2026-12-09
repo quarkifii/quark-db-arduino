@@ -55,5 +55,6 @@ void loop() {
 //QUARKDB>db.testMyList.delete({"t1" : 23.3})
 // command to do delete list
 //QUARKDB>db.delete("testMyList")
-
-
+//
+// Timestamp series lists (db.create("temps", true), find({}).range(...)) are
+// shown in the timestamp-series-commandline example

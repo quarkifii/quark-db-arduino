@@ -24,8 +24,11 @@
 //CLI implementation
 //Examples in serial interface
 //QUARKDB>db.create("test")
+//QUARKDB>db.create("series", true)
 //QUARKDB>db.test.add({"test" : 22})
+//QUARKDB>db.test.add([{"test" : 22}, {"test" : 23}])
 //QUARKDB>db.test.find({"test" : 22})
+//QUARKDB>db.series.find({}).range(1793640000000, 1793650000000, -1)
 //QUARKDB>db.delete("test")
 #include "../reader/read_processor.h"
 #include "../writer/write_processor.h"
@@ -81,6 +84,8 @@ String CommandParser::processCommand(String cmd) {
     if (dbUtils->isTokenDigit(maxRecordsIn.c_str())) {
       int maxRecordsInt = atoi(maxRecordsIn.c_str());
       this->maxRecords = maxRecordsInt;
+      readProcessor->setMaxRecords(maxRecordsInt);
+      writeProcessor->setMaxRecords(maxRecordsInt);
       return " Successfully set";
     } else {
       return "ERROR:Invalid value";
@@ -92,6 +97,8 @@ String CommandParser::processCommand(String cmd) {
     if (dbUtils->isTokenDigit(maxRecordSizeIn.c_str())) {
       int maxRecordSizeInt = atoi(maxRecordSizeIn.c_str());
       this->maxRecordSize = maxRecordSizeInt;
+      readProcessor->setMaxRecordSize(maxRecordSizeInt);
+      writeProcessor->setMaxRecordSize(maxRecordSizeInt);
       return " Successfully set";
     } else {
       return "ERROR:Invalid value";
@@ -124,9 +131,10 @@ String CommandParser::processCommand(String cmd) {
     if (tokenCount == 1 && dotCount == 1 && tokStr == "create") {
       String fullCommand = sterilizeCommandPart(coreCmd);
       if(fullCommand != "") return fullCommand;
-      String lName = preProcessCommand(coreCmd);
+      bool isTimestamp = false;
+      String lName = preProcessCreateCommand(coreCmd, &isTimestamp);
       if (!lName.startsWith("ERROR:")) {
-        return processCreate(lName);
+        return processCreate(lName, isTimestamp);
       }
       return lName;
     }
@@ -145,20 +153,25 @@ String CommandParser::processCommand(String cmd) {
     if (tokenCount == 2 && tokStr.length() > 0 && tokStr.startsWith("add", 0)) {
       String commandList = sterilizeCommandList(coreCmd , mainRefCommand);
       if (commandList.startsWith("ERROR:")) return commandList;
-      String json = preProcessListCommand(listName, commandList);
+      // add() also takes an array of objects, stored best effort
+      String json = commandList.startsWith("[") && commandList.endsWith("]") ? commandList : preProcessListCommand(listName, commandList);
       if (!json.startsWith("ERROR:")) {
         return processAdd(listName, json);
       }
       return json;
     }
     if (tokenCount == 2 && tokStr.length() > 0 && tokStr.startsWith("find", 0)) {
-      String commandList = sterilizeCommandList(coreCmd , mainRefCommand);
-      if (commandList.startsWith("ERROR:")) return commandList;
-      String json = preProcessListCommand(listName, commandList);
-      if (!json.startsWith("ERROR:")) {
-        return processGet(listName, json);
+      String filter;
+      bool hasRange = false;
+      bool ascending = true;
+      long long startTime = 0;
+      long long endTime = 0;
+      String error = preProcessFindCommand(mainRefCommand, &filter, &hasRange, &startTime, &endTime, &ascending);
+      if (error != "") return error;
+      if (hasRange) {
+        return processGetRange(listName, filter, startTime, endTime, ascending);
       }
-      return json;
+      return processGet(listName, filter);
     }
     if (tokenCount == 2 && tokStr.length() > 0 && tokStr.startsWith("count", 0)) {
        return processGetCount(listName);
@@ -205,6 +218,140 @@ String CommandParser::preProcessCommand(String command) {
   return fList;
 }
 
+// Preprocess the create command: db.create("name") or db.create("name", true)
+// where the optional boolean makes the list timestamp enabled
+String CommandParser::preProcessCreateCommand(String command, bool* isTimestamp) {
+  String args = command.substring(command.indexOf("(") + 1, command.lastIndexOf(")"));
+  args.trim();
+  int closingQuote = args.indexOf("\"", 1);
+  if (!args.startsWith("\"") || closingQuote < 0) {
+    return "ERROR:Enclose list name in double quotes(\")";
+  }
+  String fList = args.substring(1, closingQuote);
+  fList.trim();
+  if (fList.length() == 0) {
+    return "ERROR:Empty List Name ->" + command;
+  }
+  String rest = args.substring(closingQuote + 1);
+  rest.trim();
+  *isTimestamp = false;
+  if (rest.length() == 0) {
+    return fList;
+  }
+  if (!rest.startsWith(",")) {
+    return "ERROR:Use valid command";
+  }
+  String flag = rest.substring(1);
+  flag.trim();
+  if (flag == "true") {
+    *isTimestamp = true;
+  } else if (flag != "false") {
+    return "ERROR:Timestamp flag must be true or false ->" + flag;
+  }
+  return fList;
+}
+
+// Splits "(...)rest": inner gets the text inside the first balanced pair of
+// parentheses (parentheses inside JSON strings are ignored), rest gets what
+// follows the closing parenthesis. False if the parentheses do not balance.
+bool CommandParser::splitCall(const String& text, String* inner, String* rest) {
+  int open = text.indexOf("(");
+  if (open < 0) {
+    return false;
+  }
+  int depth = 0;
+  bool inString = false;
+  for (unsigned int i = open; i < text.length(); i++) {
+    char c = text[i];
+    if (inString) {
+      if (c == '\\') {
+        i++;
+      } else if (c == '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      inString = true;
+    } else if (c == '(') {
+      depth++;
+    } else if (c == ')') {
+      depth--;
+      if (depth == 0) {
+        *inner = text.substring(open + 1, i);
+        *rest = text.substring(i + 1);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Preprocess the find command: db.<list>.find({...}) optionally followed by
+// .range(startTimeInMs, endTimeInMs, order) on a timestamp list, where order
+// is 1 for ascending (default) and -1 for descending. Returns "" and fills
+// the outputs, or an error message.
+String CommandParser::preProcessFindCommand(String command, String* filter, bool* hasRange, long long* startTime, long long* endTime, bool* ascending) {
+  String inner;
+  String rest;
+  if (!splitCall(command, &inner, &rest)) {
+    return "ERROR:Use valid command";
+  }
+  inner.trim();
+  String json = preProcessListCommand("", inner);
+  if (json.startsWith("ERROR:")) {
+    return json;
+  }
+  *filter = json;
+  rest.trim();
+  *hasRange = false;
+  if (rest.length() == 0) {
+    return "";
+  }
+  if (!rest.startsWith(".range(")) {
+    return "ERROR:Use valid command";
+  }
+  String rangeArgs;
+  String tail;
+  if (!splitCall(rest, &rangeArgs, &tail)) {
+    return "ERROR:Use valid command";
+  }
+  tail.trim();
+  if (tail.length() > 0) {
+    return "ERROR:Use valid command";
+  }
+  // startTimeInMs, endTimeInMs[, order]
+  String parts[3];
+  int partCount = 0;
+  int from = 0;
+  while (partCount < 3) {
+    int comma = rangeArgs.indexOf(",", from);
+    parts[partCount] = comma < 0 ? rangeArgs.substring(from) : rangeArgs.substring(from, comma);
+    parts[partCount].trim();
+    partCount++;
+    if (comma < 0) {
+      break;
+    }
+    from = comma + 1;
+    if (partCount == 3) {
+      return "ERROR:range takes startTimeInMs, endTimeInMs and an optional order (1 or -1)";
+    }
+  }
+  if (partCount < 2 || !dbUtils->parseTimestampText(parts[0].c_str(), startTime) || !dbUtils->parseTimestampText(parts[1].c_str(), endTime)) {
+    return "ERROR:range takes startTimeInMs, endTimeInMs and an optional order (1 or -1)";
+  }
+  *ascending = true;
+  if (partCount == 3) {
+    if (parts[2] == "-1") {
+      *ascending = false;
+    } else if (parts[2] != "1") {
+      return "ERROR:range order must be 1 (ascending) or -1 (descending) ->" + parts[2];
+    }
+  }
+  *hasRange = true;
+  return "";
+}
+
 // Preprocess command to perform list specific operations
 String CommandParser::preProcessListCommand(String listName, String commandList) {
   if (!commandList.startsWith("{") || commandList.lastIndexOf("}") != (int)commandList.length() - 1) {
@@ -234,6 +381,24 @@ String CommandParser::processGet(String listName, String filter) {
   }
   serializeJsonPretty(resultDocument, Serial);
   Serial.println("");
+  return recordsRetrievedMessage(total);
+}
+// Process list get within a time range from a timestamp list
+String CommandParser::processGetRange(String listName, String filter, long long startTime, long long endTime, bool ascending) {
+  if (!readProcessor->isTimestampList(listName)) {
+    return "ERROR: Not a timestamp list->" + listName;
+  }
+  JsonDocument resultDocument;
+  int total = readProcessor->getRecordsInRange(listName, filter, startTime, endTime, ascending, &resultDocument, maxRecords);
+  if (total == -1) {
+    return "ERROR: Could not read list";
+  }
+  serializeJsonPretty(resultDocument, Serial);
+  Serial.println("");
+  return recordsRetrievedMessage(total);
+}
+// Summary line printed after the records of a find
+String CommandParser::recordsRetrievedMessage(int total) {
   int resCount = total;
   if(total > maxRecords) {
      resCount = maxRecords;
@@ -283,12 +448,25 @@ String CommandParser::processSet(String listName, String updateCommand) {
   }
    return "Results Updated Count [" + String(status)  +  "]";
 }
-// Process list add element to the db
+// Process list add element to the db. An array adds its objects best
+// effort and reports how many were stored.
 String CommandParser::processAdd(String listName, String json) {
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, json);
   if (error) {
     return "ERROR: Invalid json->" + json;
+  }
+  if (doc.is<JsonArray>()) {
+    JsonArray documents = doc.as<JsonArray>();
+    int total = (int)documents.size();
+    if (total == 0) {
+      return "ERROR: Empty array->" + json;
+    }
+    int stored = writeProcessor->addRecords(listName, documents);
+    if (stored <= 0) {
+      return "Failed to add into ->" + listName;
+    }
+    return String(stored == total ? "Successfully" : "Partially") + " added " + String(stored) + "/" + String(total) + " to ->" + listName;
   }
   JsonObject jsonObj = doc.as<JsonObject>();
 
@@ -300,14 +478,14 @@ String CommandParser::processAdd(String listName, String json) {
   }
 }
 // Process list addition in the db
-String CommandParser::processCreate(String listName) {
+String CommandParser::processCreate(String listName, bool isTimestamp) {
   listName.trim();
   if (!dbUtils->validateListName(listName.c_str())) {
     return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
   }
-  bool status = writeProcessor->createList(listName);
+  bool status = writeProcessor->createList(listName, isTimestamp);
   if (status) {
-    return "Successfully created ->" + listName;
+    return "Successfully created ->" + listName + (isTimestamp ? " (timestamp)" : "");
   } else {
     return "Failed to create ->" + listName;
   }

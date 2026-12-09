@@ -20,13 +20,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//Reader interface
+// Reader interface. Resolves a list (name, recovery, kind) and hands the
+// read over to the reader of that kind: DBPlainListReader or
+// DBTimestampListReader.
 #ifndef QUARK_DB_READ_H
 #define QUARK_DB_READ_H
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
+#include "list_reader.h"
+#include "timestamp_list_reader.h"
 
 class DBReadProcessor {
   private:
@@ -36,15 +40,17 @@ class DBReadProcessor {
     int maxRecordSize;
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
-    bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
-    int queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows);
-    bool innerObjectParse(JsonPair kvx,JsonVariant jsonCheckObject);
-    int queryJsonCount(String listName);
+    DBPlainListReader* plainReader;
+    DBTimestampListReader* timestampReader;
+    DBListReader* resolveList(String* listName, bool* isTimestamp);
     String listNameFromPath(String path);
   public:
     DBReadProcessor(byte fileMode);
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDoc , int limitRows);
+    int getRecordsInRange(String listName, String selector, long long startTime, long long endTime,
+                          bool ascending, JsonDocument* resultDoc, int limitRows);
+    bool isTimestampList(String listName);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);
     String getListNames();

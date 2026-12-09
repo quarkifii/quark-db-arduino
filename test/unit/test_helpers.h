@@ -45,6 +45,17 @@ inline std::string newPath(const std::string& listName) {
   return "/__quarkdb__/" + listName + ".new";
 }
 
+// Marker file that makes a list timestamp enabled and caches its state
+inline std::string tsMarkerPath(const std::string& listName) {
+  return "/__quarkdb__/" + listName + ".ts";
+}
+
+// The state a timestamp list's marker should hold for a list file of the
+// given content
+inline std::string tsState(int count, long long last, size_t size) {
+  return "{\"count\":" + std::to_string(count) + ",\"last\":" + std::to_string(last) + ",\"size\":" + std::to_string(size) + "}\r\n";
+}
+
 // Resets the mocked SPIFFS and Serial and gives every test an initialised DB.
 class QuarkDBTest : public ::testing::Test {
  protected:
