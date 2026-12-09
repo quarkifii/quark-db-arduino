@@ -238,6 +238,32 @@ class HardwareSerial : public Stream {
 
 extern HardwareSerial Serial;
 
+// Heap statistics double for the ESP core's `ESP` object. Both cores report
+// the total free heap; the largest block that can be allocated is
+// getMaxFreeBlockSize() on ESP8266 and getMaxAllocHeap() on ESP32.
+// Tests set the values to simulate a board with more or less free memory.
+class EspClass {
+ public:
+  static constexpr uint32_t kDefaultFreeHeap = 40000;  // a typical ESP8266 with WiFi up
+  uint32_t getFreeHeap() const { return freeHeap_; }
+  uint32_t getMaxFreeBlockSize() const { return largestBlock_; }
+  uint32_t getMaxAllocHeap() const { return largestBlock_; }
+
+  // ---- test helpers ----
+  // Free heap in bytes; the largest allocatable block defaults to the same value.
+  void setFreeHeap(uint32_t freeHeap, uint32_t largestBlock = 0) {
+    freeHeap_ = freeHeap;
+    largestBlock_ = largestBlock ? largestBlock : freeHeap;
+  }
+  void reset() { setFreeHeap(kDefaultFreeHeap); }
+
+ private:
+  uint32_t freeHeap_ = kDefaultFreeHeap;
+  uint32_t largestBlock_ = kDefaultFreeHeap;
+};
+
+extern EspClass ESP;
+
 inline void delay(unsigned long) {}
 unsigned long millis();
 // Test hook: move the mock clock forward

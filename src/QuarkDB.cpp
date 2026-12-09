@@ -34,6 +34,7 @@
 QuarkDB::QuarkDB() {
   this->maxRecords = __QUARKDB_MAX_RECORDS__;
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
+  this->maxListCount = __QUARKDB_MAX_LIST_COUNT__;
   this->readProcessor = nullptr;
   this->writeProcessor = nullptr;
   this->commandParser = nullptr;
@@ -85,13 +86,50 @@ void QuarkDB::setMaxRecordSize(int maxRecordSize) {
   syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
 }
 
-// Creates a list in the file system
-bool QuarkDB::createList(String listName) {
-  return writeProcessor->createList(listName);
+// Sets the max number of lists the DB may hold: createList, importList and
+// importAll refuse to go beyond it and exportAll bundles at most that many.
+// Capped at __QUARKDB_MAX_EXPORT_LISTS__, the hard limit of the archive
+// format; a smaller value keeps list enumeration and archives small.
+void QuarkDB::setMaxListCount(int maxListCount) {
+  DBUtils utils;
+  this->maxListCount = utils.clampMaxListCount(maxListCount);
+  readProcessor->setMaxListCount(this->maxListCount);
+  writeProcessor->setMaxListCount(this->maxListCount);
+  commandParser->setMaxListCount(this->maxListCount);
+}
+
+// The max number of lists in effect
+int QuarkDB::getMaxListCount() {
+  return this->maxListCount;
+}
+
+// Creates a list in the file system. With isCompact the records are stored
+// as MessagePack (ArduinoJson serializeMsgPack) instead of JSON lines.
+bool QuarkDB::createList(String listName, bool isCompact) {
+  return writeProcessor->createList(listName, isCompact);
 }
 // Deletes a list in the file system
 bool QuarkDB::deleteList(String listName) {
   return writeProcessor->deleteList(listName);
+}
+// Replaces the list with the records of a file (JSON lines, or compact when
+// isCompact). The list is created in the same format as the file. The file
+// is fully validated before the existing list is touched.
+bool QuarkDB::importList(String listName, String filePath, bool isCompact) {
+  return writeProcessor->importList(listName, filePath, isCompact) >= 0;
+}
+// Writes the records of a list to a file, as JSON lines or compact
+bool QuarkDB::exportList(String listName, String filePath, bool isCompact) {
+  return readProcessor->exportList(listName, filePath, isCompact) >= 0;
+}
+// Writes every list to one QuarkDB archive file
+bool QuarkDB::exportAll(String filePath) {
+  return readProcessor->exportAll(filePath) >= 0;
+}
+// Replaces every list with the contents of a QuarkDB archive file. The
+// archive is fully validated before any existing list is touched.
+bool QuarkDB::importAll(String filePath) {
+  return writeProcessor->importAll(filePath) >= 0;
 }
 // Gets total record count from the list
 int QuarkDB::getRecordCount(String listName) {
@@ -147,9 +185,8 @@ bool QuarkDB::removeRecords(String /*listName*/) {
 }
 
 // Removes all lists from the DB
-// TBD: not implemented yet, always returns false
 bool QuarkDB::removeAllLists() {
-  return false;
+  return writeProcessor->deleteAllLists();
 }
 
 // Returns DB statistics

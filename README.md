@@ -8,6 +8,22 @@ An [Arduino](https://arduino.cc/) library for managing data just like any other 
 Data managed using ArduinoJson and SPIFFS file system for ESP boards.    
 API and usage details can be found [here](/API.md)
 
+## Features
+
+* Create, add, find (with `$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$eleMatch` and dot paths), update and delete JSON documents in named lists
+* Same operations from a sketch (API) or from the serial monitor (`QUARKDB>` command line)
+* Lists stored as JSON lines, or *compact* lists stored as MessagePack
+  (ArduinoJson `serializeMsgPack()`) for a smaller flash footprint, chosen per list
+* Export / import a list to / from a JSON lines or compact file (`exportList`, `importList`)
+* Back up and restore the whole database in one file (`exportAll`, `importAll`),
+  validated with a checksum before anything is replaced
+* Cloud backup over MQTT (`QuarkMqttTransport.h` / `QuarkTransport.h`) with a per-list oplog for offline changes and on-demand or automatic restore
+* Crash-safe rewrites and imports: a power loss never leaves a list half written
+* Memory planned up front: every operation streams records through one buffer of at most
+  the max record size; the imports check the free heap before loading a file or one list
+  section of an archive. Limits (`setMaxRecordSize`, `setMaxRecords`, `setMaxListCount`)
+  are under the sketch's control; see the prerequisites section at the top of [API.md](/API.md)
+
 ### Cloud backup over MQTT
 Lists can be backed up to the cloud through an MQTT topic pair. The device
 stays the master copy: every change is logged to a per list oplog and

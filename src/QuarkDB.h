@@ -40,6 +40,7 @@ class QuarkDB {
     byte fileMode;
     int maxRecords;
     int maxRecordSize;
+    int maxListCount;
     String databaseName;
     DBReadProcessor* readProcessor;
     DBWriteProcessor* writeProcessor;
@@ -49,9 +50,13 @@ class QuarkDB {
   public:
     QuarkDB();
     bool init(byte mode);
-    bool createList(String listName);
+    bool createList(String listName, bool isCompact = false);
     void processSerialCommand();
     bool deleteList(String listName);
+    bool importList(String listName, String filePath, bool isCompact);
+    bool exportList(String listName, String filePath, bool isCompact);
+    bool exportAll(String filePath);
+    bool importAll(String filePath);
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDocument);
     int getRecords(String listName, String selector, JsonDocument* resultDocument , int limitRows);
@@ -61,7 +66,9 @@ class QuarkDB {
     bool removeRecords(String listName); 
     bool removeAllLists(); 
     void setMaxRecords(int maxRecords);
-    void setMaxRecordSize(int maxRecordSize);       
+    void setMaxRecordSize(int maxRecordSize);
+    void setMaxListCount(int maxListCount);
+    int getMaxListCount();
     JsonDocument * getDBStat();
 
     // ---- Cloud backup over MQTT (see sync/sync_manager.h for the protocol) ----

@@ -140,3 +140,43 @@ TEST_F(MockFSTest, StorageMetricsTrackFilesAndTotalBytes) {
   SPIFFS.setInfoResult(false);
   EXPECT_FALSE(SPIFFS.info(info));
 }
+
+TEST_F(MockFSTest, WriteBudgetSimulatesFullFlash) {
+  SPIFFS.failWriteAfter(3);
+  File f = SPIFFS.open("/f", "w");
+  EXPECT_EQ(f.print("abcd"), 3u);   // fourth byte does not fit
+  EXPECT_EQ(f.print("e"), 0u);
+  f.close();
+  EXPECT_EQ(SPIFFS.readRaw("/f"), "abc");
+  SPIFFS.unlimitedWrites();
+  f = SPIFFS.open("/f", "a");
+  EXPECT_EQ(f.print("e"), 1u);
+  f.close();
+  EXPECT_EQ(SPIFFS.readRaw("/f"), "abce");
+  SPIFFS.failWriteAfter(1);
+  SPIFFS.reset();   // reset lifts the budget too
+  f = SPIFFS.open("/g", "w");
+  EXPECT_EQ(f.print("xyz"), 3u);
+}
+
+TEST_F(MockFSTest, RenameFailureInjection) {
+  SPIFFS.writeRaw("/a", "A");
+  SPIFFS.failRename();
+  EXPECT_FALSE(SPIFFS.rename("/a", "/b"));
+  EXPECT_TRUE(SPIFFS.exists("/a"));
+  SPIFFS.failRename(false);
+  EXPECT_TRUE(SPIFFS.rename("/a", "/b"));
+  EXPECT_EQ(SPIFFS.readRaw("/b"), "A");
+}
+
+TEST_F(MockFSTest, ReadBytesAndSeekOnBinaryContent) {
+  SPIFFS.writeRaw("/bin", std::string("\x00\xC1\xFF" "ab", 5));
+  File f = SPIFFS.open("/bin", "r");
+  char buf[5];
+  EXPECT_EQ(f.readBytes(buf, 2), 2u);
+  EXPECT_EQ(static_cast<unsigned char>(buf[1]), 0xC1);
+  EXPECT_TRUE(f.seek(4));
+  EXPECT_EQ(f.read(), 'b');
+  EXPECT_EQ(f.readBytes(buf, 2), 0u);
+  EXPECT_FALSE(f.seek(6));
+}
