@@ -994,6 +994,9 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
     abortRestore(s);
     return false;
   }
+  if (dbUtils->isTimestampList(s->name)) {
+    dbUtils->clearTimestampState(s->name);
+  }
   oplog->clearLog(s->name);
   s->inst = s->restoreInst;
   s->seq = s->restoreSeq;

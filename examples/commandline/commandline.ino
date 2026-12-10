@@ -129,5 +129,6 @@ void loop() {
 //QUARKDB>db.exportAll("quarkdb-export.dm")
 // command to restore all lists from that file (existing lists are removed first)
 //QUARKDB>db.importAll("quarkdb-export.dm")
-
-
+//
+// Timestamp series lists (db.createTimedList("temps"), find({}).range(...))
+// are shown in the timestamp-series-commandline example

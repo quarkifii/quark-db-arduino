@@ -20,7 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-
 // Record writers implementation (see list_writer.h)
 #include "list_writer.h"
 #include "../utils/format_utils.h"

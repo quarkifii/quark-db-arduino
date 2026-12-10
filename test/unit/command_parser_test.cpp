@@ -404,3 +404,264 @@ TEST_F(CommandLineTest, AggregateGroupByErrors) {
   EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MEDIAN\" , \"age\").groupBy(\"a\")"), "ERROR:Invalid aggregate type ->MEDIAN"));
   EXPECT_TRUE(has(cli("QUARKDB>db.ghost.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"a\")"), "ERROR: Error reading list->ghost"));
 }
+
+// ------------------------------------------------- timestamp lists (CLI) --
+
+class TimestampCommandLineTest : public CommandLineTest {
+ protected:
+  void seedSeries() {
+    ASSERT_TRUE(has(cli("QUARKDB>db.createTimedList(\"series\")"), "Successfully created ->series [timestamp]"));
+    ASSERT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640969000,\"id\":\"r2\"})"), "Successfully added"));
+    ASSERT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640967000,\"id\":\"r0\"})"), "Successfully added"));
+    ASSERT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640971000,\"id\":\"r4\"})"), "Successfully added"));
+    ASSERT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640968000,\"id\":\"r1\"})"), "Successfully added"));
+    ASSERT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640970000,\"id\":\"r3\"})"), "Successfully added"));
+  }
+  // Order in which the given ids appear in the output (-1 when missing)
+  static std::vector<int> positions(const std::string& out, std::initializer_list<const char*> ids) {
+    std::vector<int> v;
+    for (const char* id : ids) {
+      size_t p = out.find(std::string("\"") + id + "\"");
+      v.push_back(p == std::string::npos ? -1 : static_cast<int>(p));
+    }
+    return v;
+  }
+  static bool ordered(const std::vector<int>& v) {
+    for (size_t i = 0; i < v.size(); i++) {
+      if (v[i] < 0) return false;
+      if (i > 0 && v[i - 1] >= v[i]) return false;
+    }
+    return true;
+  }
+};
+
+TEST_F(TimestampCommandLineTest, CreateWithTimedListCommand) {
+  EXPECT_TRUE(has(cli("QUARKDB>db.createTimedList(\"series\")"), "Successfully created ->series [timestamp]"));
+  EXPECT_TRUE(db.isTimestampList("series"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.create(\"plain\", false)"), "Successfully created ->plain"));
+  EXPECT_FALSE(db.isTimestampList("plain"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.create(\"other\")"), "Successfully created ->other"));
+  EXPECT_FALSE(db.isTimestampList("other"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.create(\"compact\", true)"), "Successfully created ->compact [compact]"));
+  EXPECT_FALSE(db.isTimestampList("compact"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.createTimedList( \"spaced\" )"), "Successfully created ->spaced [timestamp]"));
+  EXPECT_TRUE(db.isTimestampList("spaced"));
+}
+
+TEST_F(TimestampCommandLineTest, CreateTimedListValidation) {
+  EXPECT_TRUE(has(cli("QUARKDB>db.createTimedList(\"series\", true)"), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.createTimedList(\"series\" true)"), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.createTimedList(series)"), "Enclose list name in double quotes"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.createTimedList(\"\")"), "Empty List Name"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.createTimedList(\"bad name\")"), "alphanumeric"));
+  EXPECT_TRUE(SPIFFS.paths().empty());
+}
+
+TEST_F(TimestampCommandLineTest, AddRequiresTimestamp) {
+  cli("QUARKDB>db.createTimedList(\"series\")");
+  std::string out = cli("QUARKDB>db.series.add({\"id\":\"x\"})");
+  EXPECT_TRUE(has(out, "Failed to add into ->series")) << out;
+  EXPECT_TRUE(has(out, "needs a valid \"_ts\"")) << out;
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":\"1793640967000\",\"id\":\"x\"})"), "Failed to add into ->series"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640967000.5,\"id\":\"x\"})"), "Failed to add into ->series"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.count()"), "Total Count -> 0"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640967000,\"id\":\"x\"})"), "Successfully added to ->series"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.count()"), "Total Count -> 1"));
+}
+
+TEST_F(TimestampCommandLineTest, AddArrayIsBestEffort) {
+  cli("QUARKDB>db.createTimedList(\"series\")");
+  std::string out = cli("QUARKDB>db.series.add([{\"_ts\":1793640968000,\"id\":\"b\"},{\"id\":\"no-ts\"},{\"_ts\":1793640967000,\"id\":\"a\"}])");
+  EXPECT_TRUE(has(out, "Partially added 2/3 to ->series")) << out;
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add([{\"_ts\":1793640969000,\"id\":\"c\"}])"), "Successfully added 1/1 to ->series"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add([{\"id\":\"x\"},{\"id\":\"y\"}])"), "Failed to add into ->series"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add([])"), "ERROR: Empty array"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add([{\"_ts\":1}"), "Use valid command"));
+  std::string found = cli("QUARKDB>db.series.find({})");
+  EXPECT_TRUE(ordered(positions(found, {"a", "b", "c"}))) << found;
+  EXPECT_TRUE(has(found, "3/3 Records Retrieved")) << found;
+}
+
+TEST_F(TimestampCommandLineTest, AddArrayOnPlainList) {
+  cli("QUARKDB>db.create(\"plain\")");
+  EXPECT_TRUE(has(cli("QUARKDB>db.plain.add([{\"id\":\"a\"},{\"id\":\"b\"}])"), "Successfully added 2/2 to ->plain"));
+  EXPECT_EQ(db.getRecordCount("plain"), 2);
+}
+
+TEST_F(TimestampCommandLineTest, FindReturnsTimestampOrder) {
+  seedSeries();
+  std::string found = cli("QUARKDB>db.series.find({})");
+  EXPECT_TRUE(ordered(positions(found, {"r0", "r1", "r2", "r3", "r4"}))) << found;
+  EXPECT_TRUE(has(found, "5/5 Records Retrieved")) << found;
+}
+
+TEST_F(TimestampCommandLineTest, FindRangeDescending) {
+  seedSeries();
+  std::string found = cli("QUARKDB>db.series.find({}).range(1793640967000, 1793640971000, -1)");
+  EXPECT_TRUE(ordered(positions(found, {"r3", "r2", "r1"}))) << found;
+  EXPECT_FALSE(has(found, "\"r0\"")) << found;  // exclusive bounds
+  EXPECT_FALSE(has(found, "\"r4\"")) << found;
+  EXPECT_TRUE(has(found, "3/3 Records Retrieved")) << found;
+}
+
+TEST_F(TimestampCommandLineTest, FindRangeAscendingAndDefaultOrder) {
+  seedSeries();
+  std::string found = cli("QUARKDB>db.series.find({}).range(1793640967000, 1793640971000, 1)");
+  EXPECT_TRUE(ordered(positions(found, {"r1", "r2", "r3"}))) << found;
+  found = cli("QUARKDB>db.series.find({}).range(1793640967000, 1793640971000)");
+  EXPECT_TRUE(ordered(positions(found, {"r1", "r2", "r3"}))) << found;
+  found = cli("QUARKDB>db.series.find( { } ) . range( 1793640967000 , 1793640971000 , -1 )");
+  EXPECT_TRUE(has(found, "ERROR:Use valid command")) << found;  // no space before .range
+  found = cli("QUARKDB>db.series.find({}).range( 1793640967000 , 1793640971000 , -1 )");
+  EXPECT_TRUE(ordered(positions(found, {"r3", "r2", "r1"}))) << found;
+}
+
+TEST_F(TimestampCommandLineTest, FindRangeWithFilterAndNegativeStart) {
+  seedSeries();
+  std::string found = cli("QUARKDB>db.series.find({\"id\":\"r1\"}).range(-1, 9007199254740992, -1)");
+  EXPECT_TRUE(has(found, "\"r1\"")) << found;
+  EXPECT_TRUE(has(found, "1/1 Records Retrieved")) << found;
+  found = cli("QUARKDB>db.series.find({\"id\":\"r1\"}).range(1793640968000, 1793640969000)");
+  EXPECT_TRUE(has(found, "0/0 Records Retrieved")) << found;
+}
+
+TEST_F(TimestampCommandLineTest, FindRangeValidation) {
+  seedSeries();
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(1793640967000)"), "range takes startTimeInMs, endTimeInMs"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range()"), "range takes startTimeInMs, endTimeInMs"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(a, b)"), "range takes startTimeInMs, endTimeInMs"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(1.5, 2)"), "range takes startTimeInMs, endTimeInMs"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(1, 2, -1, 4)"), "range takes startTimeInMs, endTimeInMs"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(1, 2, 0)"), "range order must be 1 (ascending) or -1 (descending)"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(1, 2, desc)"), "range order must be 1 (ascending) or -1 (descending)"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(99999999999999999999, 2)"), "range takes startTimeInMs, endTimeInMs"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(1, 2"), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).limit(1, 2)"), "ERROR:Only .aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}).range(1, 2).range(1, 2)"), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find({}"), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.find(x)"), "Add valid json object with {}"));
+}
+
+TEST_F(TimestampCommandLineTest, FindRangeOnPlainOrMissingListFails) {
+  cli("QUARKDB>db.create(\"plain\")");
+  cli("QUARKDB>db.plain.add({\"_ts\":5})");
+  EXPECT_TRUE(has(cli("QUARKDB>db.plain.find({}).range(0, 10)"), "ERROR: Not a timestamp list->plain"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.ghost.find({}).range(0, 10)"), "ERROR: Not a timestamp list->ghost"));
+}
+
+TEST_F(TimestampCommandLineTest, FindStillHandlesParenthesesInsideJsonStrings) {
+  cli("QUARKDB>db.createTimedList(\"series\")");
+  cli("QUARKDB>db.series.add({\"_ts\":1793640967000,\"id\":\"a(b)\"})");
+  std::string found = cli("QUARKDB>db.series.find({\"id\":\"a(b)\"}).range(0, 1793640967001, 1)");
+  EXPECT_TRUE(has(found, "a(b)")) << found;
+  EXPECT_TRUE(has(found, "1/1 Records Retrieved")) << found;
+  found = cli("QUARKDB>db.series.find({\"id\":\"a(b)\"})");
+  EXPECT_TRUE(has(found, "1/1 Records Retrieved")) << found;
+}
+
+TEST_F(TimestampCommandLineTest, SetMaxRecordsLimitsRangeOutput) {
+  seedSeries();
+  cli("QUARKDB>set max_records=2");
+  std::string found = cli("QUARKDB>db.series.find({}).range(0, 9007199254740992, -1)");
+  EXPECT_TRUE(has(found, "2/5 Records Retrieved")) << found;
+  EXPECT_TRUE(ordered(positions(found, {"r4", "r3"}))) << found;
+  EXPECT_FALSE(has(found, "\"r2\"")) << found;
+}
+
+TEST_F(TimestampCommandLineTest, UpdateAndDeleteOnTimestampList) {
+  seedSeries();
+  // without "_ts": fields replaced in place, "_ts" kept
+  std::string out = cli("QUARKDB>db.series.update({ \"filter\" : {\"id\" : \"r1\"} , \"updateObj\" : {\"id\" : \"r1\", \"note\" : \"checked\"} })");
+  EXPECT_TRUE(has(out, "Results Updated Count [1]")) << out;
+  std::string found = cli("QUARKDB>db.series.find({\"note\" : \"checked\"})");
+  EXPECT_TRUE(has(found, "\"_ts\": 1793640968000")) << found;
+  // with "_ts": the single match moves
+  out = cli("QUARKDB>db.series.update({ \"filter\" : {\"id\" : \"r1\"} , \"updateObj\" : {\"_ts\" : 1793640972000, \"id\" : \"r1-moved\"} })");
+  EXPECT_TRUE(has(out, "Results Updated Count [1]")) << out;
+  found = cli("QUARKDB>db.series.find({})");
+  EXPECT_TRUE(ordered(positions(found, {"r0", "r2", "r3", "r4", "r1-moved"}))) << found;
+  // with "_ts" and several matches: refused
+  out = cli("QUARKDB>db.series.update({ \"filter\" : {} , \"updateObj\" : {\"_ts\" : 1793640972000, \"id\" : \"all\"} })");
+  EXPECT_TRUE(has(out, "ERROR: Could not update list")) << out;
+  EXPECT_TRUE(has(out, "Selector matches 5 records")) << out;
+  // without "_ts" and several matches: fine
+  out = cli("QUARKDB>db.series.update({ \"filter\" : {\"id\" : {\"$eq\" : \"r0\"}} , \"updateObj\" : {\"id\" : \"r0\"} })");
+  EXPECT_TRUE(has(out, "Results Updated Count [1]")) << out;
+  out = cli("QUARKDB>db.series.update({ \"filter\" : {} , \"updateObj\" : {\"id\" : \"same\"} })");
+  EXPECT_TRUE(has(out, "Results Updated Count [5]")) << out;
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.count()"), "Total Count -> 5"));
+  // an invalid "_ts" is refused
+  out = cli("QUARKDB>db.series.update({ \"filter\" : {\"id\" : \"same\"} , \"updateObj\" : {\"_ts\" : \"soon\"} })");
+  EXPECT_TRUE(has(out, "ERROR: Could not update list")) << out;
+  found = cli("QUARKDB>db.series.find({})");
+  const char* stamps[] = {"1793640967000", "1793640969000", "1793640970000", "1793640971000", "1793640972000"};
+  size_t last = 0;
+  for (const char* stamp : stamps) {
+    size_t pos = found.find(std::string("\"_ts\": ") + stamp);
+    EXPECT_NE(pos, std::string::npos) << found;
+    EXPECT_GT(pos, last) << found;
+    last = pos;
+  }
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.delete({\"_ts\":{\"$lt\":1793640970000}})"), "Results Deleted Count [2]"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.count()"), "Total Count -> 3"));
+}
+
+TEST_F(TimestampCommandLineTest, EmptyRecordsAreRefused) {
+  seedSeries();
+  std::string out = cli("QUARKDB>db.series.add({\"_ts\":1793640975000})");
+  EXPECT_TRUE(has(out, "Failed to add into ->series")) << out;
+  EXPECT_TRUE(has(out, "needs at least one field besides \"_ts\"")) << out;
+  out = cli("QUARKDB>db.series.update({ \"filter\" : {\"id\" : \"r1\"} , \"updateObj\" : {} })");
+  EXPECT_TRUE(has(out, "ERROR: Could not update list")) << out;
+  EXPECT_TRUE(has(out, "Update needs at least one field besides \"_ts\"")) << out;
+  out = cli("QUARKDB>db.series.update({ \"filter\" : {\"id\" : \"r1\"} , \"updateObj\" : {\"_ts\" : 1793640968000} })");
+  EXPECT_TRUE(has(out, "ERROR: Could not update list")) << out;
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.count()"), "Total Count -> 5"));
+  std::string found = cli("QUARKDB>db.series.find({\"id\" : \"r1\"})");
+  EXPECT_TRUE(has(found, "1/1 Records Retrieved")) << found;
+}
+
+TEST_F(TimestampCommandLineTest, SetMaxRecordsLimitsAdds) {
+  cli("QUARKDB>set max_records=2");
+  cli("QUARKDB>db.createTimedList(\"series\")");
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640967000,\"id\":\"a\"})"), "Successfully added"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640968000,\"id\":\"b\"})"), "Successfully added"));
+  std::string out = cli("QUARKDB>db.series.add({\"_ts\":1793640969000,\"id\":\"c\"})");
+  EXPECT_TRUE(has(out, "Failed to add into ->series")) << out;
+  EXPECT_TRUE(has(out, "List full, max records 2")) << out;
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.add({\"_ts\":1793640968000,\"id\":\"b2\"})"), "Successfully added"));  // replacement
+  EXPECT_TRUE(has(cli("QUARKDB>db.series.count()"), "Total Count -> 2"));
+  cli("QUARKDB>db.create(\"plain\")");
+  out = cli("QUARKDB>db.plain.add([{\"id\":\"a\"},{\"id\":\"b\"},{\"id\":\"c\"}])");
+  EXPECT_TRUE(has(out, "Partially added 2/3 to ->plain")) << out;
+  EXPECT_TRUE(has(cli("QUARKDB>db.plain.add({\"id\":\"d\"})"), "Failed to add into ->plain"));
+  EXPECT_TRUE(has(cli("QUARKDB>set max_records=5"), "Successfully set"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.plain.add({\"id\":\"d\"})"), "Successfully added"));
+  EXPECT_EQ(db.getRecordCount("plain"), 3);
+}
+
+TEST_F(TimestampCommandLineTest, ShowListsMarksTimestampLists) {
+  cli("QUARKDB>db.create(\"plain\")");
+  cli("QUARKDB>db.create(\"comp\", true)");
+  cli("QUARKDB>db.createTimedList(\"series\")");
+  std::string out = cli("QUARKDB>show lists");
+  EXPECT_TRUE(has(out, "Lists found are..\nplain\ncomp [compact]\nseries [timestamp]") ||
+              (has(out, "\nplain") && has(out, "\ncomp [compact]") && has(out, "\nseries [timestamp]"))) << out;
+  EXPECT_FALSE(has(out, "plain [timestamp]")) << out;
+  EXPECT_FALSE(has(out, "comp [timestamp]")) << out;
+  cli("QUARKDB>db.delete(\"series\")");
+  out = cli("QUARKDB>show lists");
+  EXPECT_TRUE(has(out, "plain") && has(out, "comp [compact]")) << out;
+  EXPECT_FALSE(has(out, "series")) << out;
+}
+
+TEST_F(TimestampCommandLineTest, ShowListsIgnoresOrphanMarker) {
+  SPIFFS.writeRaw(tsMarkerPath("orphan"), "");
+  EXPECT_TRUE(has(cli("QUARKDB>show lists"), "No Lists Found"));
+}
+
+TEST_F(TimestampCommandLineTest, DeleteListRemovesMarker) {
+  cli("QUARKDB>db.createTimedList(\"series\")");
+  EXPECT_TRUE(has(cli("QUARKDB>db.delete(\"series\")"), "Successfully deleted ->series"));
+  EXPECT_TRUE(SPIFFS.paths().empty());
+}

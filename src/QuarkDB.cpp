@@ -86,10 +86,10 @@ void QuarkDB::setMaxRecordSize(int maxRecordSize) {
   syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
 }
 
-// Sets the max number of lists the DB may hold: createList, importList and
-// importAll refuse to go beyond it and exportAll bundles at most that many.
-// Capped at __QUARKDB_MAX_EXPORT_LISTS__, the hard limit of the archive
-// format; a smaller value keeps list enumeration and archives small.
+// Sets the max number of lists the DB may hold: createList, createTimedList,
+// importList and importAll refuse to go beyond it and exportAll bundles at
+// most that many. Capped at __QUARKDB_MAX_EXPORT_LISTS__, the hard limit of
+// the archive format; a smaller value keeps list enumeration and archives small.
 void QuarkDB::setMaxListCount(int maxListCount) {
   DBUtils utils;
   this->maxListCount = utils.clampMaxListCount(maxListCount);
@@ -107,6 +107,17 @@ int QuarkDB::getMaxListCount() {
 // as MessagePack (ArduinoJson serializeMsgPack) instead of JSON lines.
 bool QuarkDB::createList(String listName, bool isCompact) {
   return writeProcessor->createList(listName, isCompact);
+}
+
+// Creates a timestamp list in the file system. Keeps its records sorted by
+// the root "_ts" key (epoch milliseconds), which every record must carry.
+bool QuarkDB::createTimedList(String listName) {
+  return writeProcessor->createTimedList(listName);
+}
+
+// True when the list exists and is timestamp enabled
+bool QuarkDB::isTimestampList(String listName) {
+  return readProcessor->isTimestampList(listName);
 }
 // Deletes a list in the file system
 bool QuarkDB::deleteList(String listName) {
@@ -172,6 +183,15 @@ int QuarkDB::getAggregate(String listName, String selector, String element, int 
 int QuarkDB::getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDocument) {
   return readProcessor->getAggregateByGroup(listName, selector, aggregateElement, groupByElement, aggregateType, resultDocument);
 }
+// Retrieves the records of a timestamp list with startTime < "_ts" < endTime
+// as a JSON Array ordered by "_ts" (ascending or descending)
+int QuarkDB::getRecords(String listName, String selector, long long startTime, long long endTime, bool ascending, JsonDocument* resultDocument) {
+  return readProcessor->getRecordsInRange(listName, selector, startTime, endTime, ascending, resultDocument, maxRecords);
+}
+// Same as above, limited to the first limitRows records of the ordered result
+int QuarkDB::getRecords(String listName, String selector, long long startTime, long long endTime, bool ascending, JsonDocument* resultDocument, int limitRows) {
+  return readProcessor->getRecordsInRange(listName, selector, startTime, endTime, ascending, resultDocument, limitRows);
+}
 // Updates records as per the matching selector
 int QuarkDB::updateRecords(String listName, String selector, JsonObject document) {
   return writeProcessor->updateRecords(listName, selector,&document);
@@ -180,9 +200,15 @@ int QuarkDB::updateRecords(String listName, String selector, JsonObject document
 int QuarkDB::deleteRecords(String listName, String selector) {
   return writeProcessor->deleteRecords(listName, selector);
 }
-// Add record as to the list
+// Add record as to the list. On a timestamp list the record must carry a
+// valid root "_ts" and replaces any stored record with the same "_ts".
 bool QuarkDB::addRecord(String listName, JsonObject document) {
   return this->writeProcessor->addRecord(listName, &document);
+}
+// Add several records at once (best effort: invalid ones are skipped).
+// Returns the number stored, -1 if the list is missing or invalid.
+int QuarkDB::addRecords(String listName, JsonArray documents) {
+  return this->writeProcessor->addRecords(listName, documents);
 }
 // Process command line interface through serial interface
 void QuarkDB::processSerialCommand() {

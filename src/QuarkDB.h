@@ -52,6 +52,8 @@ class QuarkDB {
     QuarkDB();
     bool init(byte mode);
     bool createList(String listName, bool isCompact = false);
+    bool createTimedList(String listName);
+    bool isTimestampList(String listName);
     void processSerialCommand();
     bool deleteList(String listName);
     bool importList(String listName, String filePath, bool isCompact);
@@ -64,9 +66,15 @@ class QuarkDB {
     double getAggregate(String listName, String selector, String element, int aggregateType);
     int getAggregate(String listName, String selector, String element, int aggregateType, double* result);
     int getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDocument);
+    // Timestamp lists only: records with startTime < "_ts" < endTime (epoch
+    // milliseconds), ordered by "_ts". long long because long is 32 bits on
+    // ESP8266/ESP32 and cannot hold epoch milliseconds.
+    int getRecords(String listName, String selector, long long startTime, long long endTime, bool ascending, JsonDocument* resultDocument);
+    int getRecords(String listName, String selector, long long startTime, long long endTime, bool ascending, JsonDocument* resultDocument, int limitRows);
     int updateRecords(String listName , String selector,JsonObject document);
     int deleteRecords(String listName , String selector);
     bool addRecord(String listName, JsonObject document);
+    int addRecords(String listName, JsonArray documents);
     bool removeRecords(String listName); 
     bool removeAllLists(); 
     void setMaxRecords(int maxRecords);

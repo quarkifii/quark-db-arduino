@@ -24,10 +24,13 @@
 //Examples in serial interface
 //QUARKDB>db.create("test")
 //QUARKDB>db.create("test", true)            compact list
+//QUARKDB>db.createTimedList("series")       timestamp list
 //QUARKDB>db.test.add({"test" : 22})
+//QUARKDB>db.test.add([{"test" : 22}, {"test" : 23}])
 //QUARKDB>db.test.find({"test" : 22})
 //QUARKDB>db.test.find({"test" : 22}).aggregate("MAX" , "score")
 //QUARKDB>db.test.find({}).aggregate("AVG" , "score").groupBy("location")
+//QUARKDB>db.series.find({}).range(1793640000000, 1793650000000, -1)
 //QUARKDB>db.delete("test")
 //QUARKDB>db.exportList("test", "test.jsonl", false)
 //QUARKDB>db.importList("test", "test.jsonl", false)
@@ -118,10 +121,11 @@ String CommandParser::processCommand(String cmd) {
     if (tokenCount == 1 && tokStr.length() == 0) {
       return "ERROR:Invalid command -> Empty db";
     }
-    if (tokenCount == 1 && dotCount == 1 && (tokStr == "create" || tokStr == "delete" || tokStr == "importList" || tokStr == "exportList" || tokStr == "exportAll" || tokStr == "importAll")) {
+    if (tokenCount == 1 && dotCount == 1 && (tokStr == "create" || tokStr == "createTimedList" || tokStr == "delete" || tokStr == "importList" || tokStr == "exportList" || tokStr == "exportAll" || tokStr == "importAll")) {
       String fullCommand = CommandUtils::sterilizeCommandPart(coreCmd);
       if(fullCommand != "") return fullCommand;
       if (tokStr == "create") return writeParser->processCreateCommand(coreCmd);
+      if (tokStr == "createTimedList") return writeParser->processCreateTimedListCommand(coreCmd);
       if (tokStr == "delete") return writeParser->processDeleteCommand(coreCmd);
       if (tokStr == "importList") return writeParser->processImportList(coreCmd);
       if (tokStr == "exportList") return readParser->processExportList(coreCmd);
@@ -160,7 +164,9 @@ String CommandParser::processListCommand(String listName, String command, String
   }
   String commandList = CommandUtils::sterilizeCommandList(coreCmd , mainRefCommand);
   if (commandList.startsWith("ERROR:")) return commandList;
-  String json = CommandUtils::preProcessListCommand(commandList);
+  String json = (isAdd && commandList.startsWith("[") && commandList.endsWith("]"))
+                    ? commandList
+                    : CommandUtils::preProcessListCommand(commandList);
   if (json.startsWith("ERROR:")) {
     return json;
   }

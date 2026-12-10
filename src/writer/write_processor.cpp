@@ -36,8 +36,6 @@
 #endif
 #include <stdlib.h>
 
-
-
 DBWriteProcessor::DBWriteProcessor(byte fileMode) {
   this->fileMode = fileMode;
   this->maxRecords = __QUARKDB_MAX_RECORDS__;
@@ -46,6 +44,7 @@ DBWriteProcessor::DBWriteProcessor(byte fileMode) {
   dbUtils = new DBUtils();
   dbFilter = new DBFilterProcessor();
   listener = NULL;
+  timestampWriter = new DBTimestampListWriter(dbUtils, dbFilter, new DBTimestampListReader(dbUtils, dbFilter));
 }
 
 // Observer notified after every successful write
@@ -63,10 +62,55 @@ bool DBWriteProcessor::listLimitReached(String listName) {
   return true;
 }
 
+// Checks the list name, recovers an interrupted rewrite, and verifies that
+// the list file exists.
+bool DBWriteProcessor::prepareListWrite(String* listName) {
+  listName->trim();
+  if (!dbUtils->validateListName(listName->c_str())) {
+    Serial.println("ERROR:List Name Invalid ->" + *listName);
+    return false;
+  }
+  dbUtils->recoverList(*listName);
+  if (!SPIFFS.exists(dbUtils->getListFileName(*listName))) {
+    Serial.println("ERROR:List does not exist ->" + *listName);
+    return false;
+  }
+  return true;
+}
+
+int DBWriteProcessor::countJsonRecords(String listName) {
+  DBListReader reader;
+  if (!reader.open(dbUtils->getListFileName(listName), maxRecordSize)) {
+    Serial.println("Error opening file for reading");
+    return -1;
+  }
+  int count = 0;
+  JsonDocument record;
+  int status;
+  while ((status = reader.next(&record, NULL)) != QUARKDB_RECORD_END) {
+    if (status == QUARKDB_RECORD_OK) {
+      count++;
+    }
+  }
+  bool oom = reader.outOfMemory();
+  reader.close();
+  return oom ? -1 : count;
+}
+
 // Create a list in the filesystem. A compact list stores its records as
 // MessagePack frames behind a header (see utils/format_utils.h); a JSON
 // list (the default) is an empty file that grows one JSON line per record.
 bool DBWriteProcessor::createList(String listName, bool isCompact) {
+  return createListInternal(listName, isCompact, false);
+}
+
+// Create a timestamp-enabled list in the filesystem. Records are kept sorted
+// by root "_ts" and accompanied by a ".ts" marker/state file.
+bool DBWriteProcessor::createTimedList(String listName) {
+  return createListInternal(listName, false, true);
+}
+
+bool DBWriteProcessor::createListInternal(String listName, bool isCompact, bool isTimestamp) {
   listName.trim();
   if(!dbUtils->validateListName(listName.c_str())) {
     return false;
@@ -80,15 +124,33 @@ bool DBWriteProcessor::createList(String listName, bool isCompact) {
   if (listLimitReached(listName)) {
     return false;
   }
+  // A marker without a list is left over from a create or delete that lost
+  // power halfway. It must not make this new list timestamp enabled.
+  String markerFileName = dbUtils->getTimestampMarkerFileName(listName);
+  if (SPIFFS.exists(markerFileName) && !SPIFFS.remove(markerFileName)) {
+    return false;
+  }
+  // The marker goes first: if power is lost before the data file exists the
+  // list does not exist yet and the stale marker is cleaned up above.
+  if (isTimestamp && !dbUtils->writeTimestampState(listName, 0, QUARKDB_TS_OPEN_START, 0)) {
+    SPIFFS.remove(markerFileName);
+    return false;
+  }
   DBListWriter writer;
   if (!writer.open(fileName, isCompact, false)) {
     Serial.println("Error opening file for writing");
     SPIFFS.remove(fileName);
+    if (isTimestamp) {
+      SPIFFS.remove(markerFileName);
+    }
     return false;
   }
   if (!writer.close()) {
     Serial.println("Error writing file ->" + fileName);
     SPIFFS.remove(fileName);
+    if (isTimestamp) {
+      SPIFFS.remove(markerFileName);
+    }
     return false;
   }
   if (listener != NULL) {
@@ -122,6 +184,11 @@ bool DBWriteProcessor::deleteList(String listName) {
   if (!SPIFFS.remove(fileName)) {
     return false;
   }
+  // The marker goes last; a stale one is cleaned up by the next createList()
+  String markerFileName = dbUtils->getTimestampMarkerFileName(listName);
+  if (SPIFFS.exists(markerFileName)) {
+    SPIFFS.remove(markerFileName);
+  }
   if (listener != NULL) {
     listener->onListDeleted(listName);
   }
@@ -144,48 +211,55 @@ bool DBWriteProcessor::deleteAllLists() {
   return allRemoved;
 }
 
-// Update records in the list
+// Update records in the list: every record matching the selector is
+// replaced by the document (see DBTimestampListWriter::updateRecords for
+// the timestamp list rules). Returns the number of matches, -1 on failure.
 int DBWriteProcessor::updateRecords(String listName , String selector,JsonObject* jsonObject) {
   JsonDocument filterDoc;
-  DeserializationError error = deserializeJson(filterDoc, selector);
-  if (error) {
+  if (deserializeJson(filterDoc, selector)) {
     Serial.println("ERROR: Invalid selector or size more than 500 bytes->" + selector);
+    return -1;
+  }
+  if (!prepareListWrite(&listName)) {
     return -1;
   }
   String updateObjectJson;
   serializeJson((*jsonObject), updateObjectJson);
-  int count = this->updateFromJson(listName, &filterDoc , updateObjectJson);
+  int count = dbUtils->isTimestampList(listName)
+                  ? timestampWriter->updateRecords(listName, &filterDoc, jsonObject)
+                  : this->updateFromJson(listName, &filterDoc, updateObjectJson);
   if (count > 0 && listener != NULL) {
     // Canonical single-line selector for the oplog
     String selectorJson;
     serializeJson(filterDoc, selectorJson);
-    listName.trim();
     listener->onRecordsUpdated(listName, selectorJson, updateObjectJson, count);
   }
   return count;
 }
 
-// Update records in the list
-int DBWriteProcessor::updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson) {
-  return this->rewriteList(listName, filterDoc, &updateObjectJson);
-}
-
-// Delete records in the list
+// Delete records in the list. Returns the number of matches, -1 on failure.
 int DBWriteProcessor::deleteRecords(String listName, String selector) {
- JsonDocument filterDoc;
-  DeserializationError error = deserializeJson(filterDoc, selector);
-  if (error) {
+  JsonDocument filterDoc;
+  if (deserializeJson(filterDoc, selector)) {
     Serial.println("ERROR: Invalid filter->" + selector);
     return -1;
   }
-  int count = this->deleteFromJson(listName, &filterDoc);
+  if (!prepareListWrite(&listName)) {
+    return -1;
+  }
+  int count = dbUtils->isTimestampList(listName)
+                  ? timestampWriter->deleteRecords(listName, &filterDoc)
+                  : this->deleteFromJson(listName, &filterDoc);
   if (count > 0 && listener != NULL) {
     String selectorJson;
     serializeJson(filterDoc, selectorJson);
-    listName.trim();
     listener->onRecordsDeleted(listName, selectorJson, count);
   }
   return count;
+}
+// Update records in the list
+int DBWriteProcessor::updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson) {
+  return this->rewriteList(listName, filterDoc, &updateObjectJson);
 }
 // Delete records in the list
 int DBWriteProcessor::deleteFromJson(String listName, JsonDocument* filterDoc) {
@@ -305,17 +379,17 @@ bool DBWriteProcessor::repairList(String listName) {
 
 // Add record in the list
 bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
-  listName.trim();
-  if(!dbUtils->validateListName(listName.c_str())) {
-    Serial.println("ERROR:List Name Invalid ->" + listName );
+  if (!prepareListWrite(&listName)) {
     return false;
   }
-  dbUtils->recoverList(listName);
+  if (dbUtils->isTimestampList(listName)) {
+    DBRecordLine record;
+    if (!timestampWriter->prepareRecord(listName, *jsonObject, &record)) {
+      return false;
+    }
+    return timestampWriter->addRecords(listName, &record, 1, listener) == 1;
+  }
   String fileName = dbUtils->getListFileName(listName);
-  if(!SPIFFS.exists(fileName)) {
-    Serial.println("ERROR:List does not exist ->" + listName );
-    return false;
-  }
   String jsonString;
   serializeJson((*jsonObject), jsonString);
   // A power loss during an earlier append can leave a partial last record.
@@ -350,6 +424,15 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
                      + String(maxRecordSize) + " ->" + listName);
       return false;
     }
+  } else {
+    int existing = countJsonRecords(listName);
+    if (existing < 0) {
+      return false;
+    }
+    if (existing >= maxRecords) {
+      Serial.println("ERROR:List full, max records " + String(maxRecords) + " ->" + listName + ", skipping 1");
+      return false;
+    }
   }
   if (torn && !repairList(listName)) {
     return false;
@@ -367,12 +450,134 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
   } else {
     writer.writeJsonLine(jsonString);
   }
-  Serial.println("writing record " +jsonString );
+  Serial.println("writing record " + jsonString);
   bool writeOk = writer.close();
   if (writeOk && listener != NULL) {
     listener->onRecordAdded(listName, jsonString);
   }
   return writeOk;
+}
+
+// Add several records in one go, best effort: elements that are not valid
+// records of the list are skipped and the rest are stored as far as
+// maxRecords allows (see DBTimestampListWriter::addRecords for how a
+// timestamp batch is cut). Returns the number stored, -1 when the list
+// cannot be written to.
+int DBWriteProcessor::addRecords(String listName, JsonArray documents) {
+  if (!prepareListWrite(&listName)) {
+    return -1;
+  }
+  int total = (int)documents.size();
+  if (total == 0) {
+    return 0;
+  }
+  if (dbUtils->isTimestampList(listName)) {
+    DBRecordLine* records = new DBRecordLine[total];
+    int count = 0;
+    for (JsonVariant document : documents) {
+      if (!document.is<JsonObject>()) {
+        Serial.println("ERROR:Skipping element that is not an object ->" + listName);
+        continue;
+      }
+      if (timestampWriter->prepareRecord(listName, document.as<JsonObject>(), &records[count])) {
+        count++;
+      }
+    }
+    int stored = timestampWriter->addRecords(listName, records, count, listener);
+    delete[] records;
+    return stored;
+  }
+  String fileName = dbUtils->getListFileName(listName);
+  bool compact = false;
+  bool needsNewline = false;
+  bool torn = false;
+  File file = SPIFFS.open(fileName, "r");
+  if (file) {
+    compact = DBFormatUtils::readMagic(file, QUARKDB_COMPACT_MAGIC);
+    if (compact) {
+      size_t bufferSize = DBMemoryUtils::recordBufferSize(file.size(), maxRecordSize);
+      uint8_t* buffer = bufferSize > 0 ? (uint8_t*)malloc(bufferSize) : NULL;
+      torn = !DBFormatUtils::lastFrameIntact(file, buffer, buffer != NULL ? bufferSize : 0);
+      free(buffer);
+    } else {
+      size_t fileSize = file.size();
+      if (fileSize > 0 && file.seek(fileSize - 1)) {
+        needsNewline = file.read() != '\n';
+      }
+    }
+    file.close();
+  }
+  int remaining = 0;
+  if (!compact) {
+    int existing = countJsonRecords(listName);
+    if (existing < 0) {
+      return -1;
+    }
+    remaining = maxRecords - existing;
+    if (remaining < 0) {
+      remaining = 0;
+    }
+  }
+  std::vector<JsonObject> admittedObjects;
+  std::vector<String> admittedJsons;
+  int skippedForCapacity = 0;
+  for (JsonVariant document : documents) {
+    if (!document.is<JsonObject>()) {
+      Serial.println("ERROR:Skipping element that is not an object ->" + listName);
+      continue;
+    }
+    JsonObject obj = document.as<JsonObject>();
+    if (compact) {
+      size_t recordSize = measureMsgPack(obj);
+      if (maxRecordSize > 0 && recordSize > (size_t)maxRecordSize) {
+        Serial.println("ERROR:Record of " + String((unsigned long)recordSize) + " bytes is larger than max record size "
+                       + String(maxRecordSize) + " ->" + listName);
+        continue;
+      }
+    } else if ((int)admittedJsons.size() >= remaining) {
+      skippedForCapacity++;
+      continue;
+    }
+    String json;
+    serializeJson(obj, json);
+    admittedObjects.push_back(obj);
+    admittedJsons.push_back(json);
+  }
+  if (skippedForCapacity > 0) {
+    Serial.println("ERROR:List full, max records " + String(maxRecords) + " ->" + listName + ", skipping " + String(skippedForCapacity));
+  }
+  if (admittedJsons.empty()) {
+    return 0;
+  }
+  if (torn && !repairList(listName)) {
+    return -1;
+  }
+  DBListWriter writer;
+  if (!writer.open(fileName, compact, true)) {
+    Serial.println("Error opening file for writing");
+    return -1;
+  }
+  if (needsNewline) {
+    writer.writeNewline();
+  }
+  int written = 0;
+  for (size_t i = 0; i < admittedJsons.size(); i++) {
+    bool ok = compact ? writer.writeRecord(admittedObjects[i]) : writer.writeJsonLine(admittedJsons[i]);
+    if (!ok) {
+      break;
+    }
+    Serial.println("writing record " + admittedJsons[i]);
+    written++;
+  }
+  if (!writer.close()) {
+    return 0;
+  }
+  if (listener != NULL) {
+    for (int i = 0; i < written; i++) {
+      listener->onRecordAdded(listName, admittedJsons[i]);
+    }
+  }
+  return written;
 }
 
 // ---- importList ----
@@ -521,6 +726,10 @@ int DBWriteProcessor::importList(String listName, String filePath, bool isCompac
   }
   if (!installStagedList(listName)) {
     return -1;
+  }
+  String markerFileName = dbUtils->getTimestampMarkerFileName(listName);
+  if (SPIFFS.exists(markerFileName)) {
+    SPIFFS.remove(markerFileName);
   }
   return count;
 }
@@ -715,6 +924,15 @@ bool DBWriteProcessor::commitArchiveLists(File* in, size_t listCount) {
       // The ".new" file is kept so recoverList() can install it later
       Serial.println("Error replacing list ->" + entry.name);
       installed = false;
+      continue;
+    }
+    String markerFileName = dbUtils->getTimestampMarkerFileName(entry.name);
+    if (entry.timestamp) {
+      if (!dbUtils->clearTimestampState(entry.name)) {
+        installed = false;
+      }
+    } else if (SPIFFS.exists(markerFileName)) {
+      SPIFFS.remove(markerFileName);
     }
   }
   return installed;
@@ -770,10 +988,11 @@ int DBWriteProcessor::importAll(String filePath) {
   return committed ? (int)listCount : -1;
 }
 
-// Sets the max records the list can hold
-// TBD: value is stored but not enforced by write operations yet
+// Sets the max records a list can hold; addRecord()/addRecords() refuse
+// records beyond it on plain and timestamp lists
 void DBWriteProcessor::setMaxRecords(int maxRecords) {
   this->maxRecords = maxRecords;
+  timestampWriter->setMaxRecords(maxRecords);
 }
 
 // Sets the max size of a single record

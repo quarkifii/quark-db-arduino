@@ -180,3 +180,40 @@ TEST_F(MockFSTest, ReadBytesAndSeekOnBinaryContent) {
   EXPECT_EQ(f.readBytes(buf, 2), 0u);
   EXPECT_FALSE(f.seek(6));
 }
+
+TEST_F(MockFSTest, PositionTracksReadsAndSeeks) {
+  SPIFFS.writeRaw("/f", "one\ntwo\nthree\n");
+  File f = SPIFFS.open("/f", "r");
+  EXPECT_EQ(f.position(), 0u);
+  EXPECT_EQ(f.readStringUntil('\n'), "one");
+  EXPECT_EQ(f.position(), 4u);
+  size_t secondLine = f.position();
+  EXPECT_EQ(f.readStringUntil('\n'), "two");
+  EXPECT_EQ(f.position(), 8u);
+  ASSERT_TRUE(f.seek(secondLine));
+  EXPECT_EQ(f.position(), secondLine);
+  EXPECT_EQ(f.readStringUntil('\n'), "two");
+  ASSERT_TRUE(f.seek(0));
+  EXPECT_EQ(f.readStringUntil('\n'), "one");
+  EXPECT_FALSE(f.seek(100));
+  File closed;
+  EXPECT_EQ(closed.position(), 0u);
+}
+
+TEST_F(MockFSTest, BytesReadCountsPerFile) {
+  SPIFFS.writeRaw("/a", "hello\nworld\n");
+  SPIFFS.writeRaw("/b", "xyz");
+  EXPECT_EQ(SPIFFS.bytesRead("/a"), 0u);
+  File f = SPIFFS.open("/a", "r");
+  f.readStringUntil('\n');
+  EXPECT_EQ(SPIFFS.bytesRead("/a"), 6u);
+  f.seek(f.size() - 1);
+  f.read();
+  EXPECT_EQ(SPIFFS.bytesRead("/a"), 7u);
+  EXPECT_EQ(SPIFFS.bytesRead("/b"), 0u);
+  f.close();
+  SPIFFS.open("/a", "w").close();  // writing does not count
+  EXPECT_EQ(SPIFFS.bytesRead("/a"), 7u);
+  SPIFFS.resetStats();
+  EXPECT_EQ(SPIFFS.bytesRead("/a"), 0u);
+}

@@ -20,7 +20,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//This is the interface for all write operations
+// Interface for all write operations. Creates and deletes lists, recovers
+// interrupted rewrites, and dispatches writes to the format-aware streaming
+// writer (plain JSON and compact MessagePack) or DBTimestampListWriter
+// (timestamp series lists).
 #ifndef QUARK_DB_WRITE_H
 #define QUARK_DB_WRITE_H
 #include <Arduino.h>
@@ -30,6 +33,8 @@
 #include "write_listener.h"
 #include "list_writer.h"
 #include "../reader/list_reader.h"
+#include "../reader/timestamp_list_reader.h"
+#include "timestamp_list_writer.h"
 #include <vector>
 
 class DBWriteProcessor {
@@ -44,6 +49,10 @@ class DBWriteProcessor {
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
     DBWriteListener* listener;
+    DBTimestampListWriter* timestampWriter;
+    bool prepareListWrite(String* listName);
+    bool createListInternal(String listName, bool isCompact, bool isTimestamp);
+    int countJsonRecords(String listName);
     int updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson);
     int deleteFromJson(String listName, JsonDocument* filterDoc);
     int rewriteList(String listName, JsonDocument* filterDoc, const String* updateObjectJson);
@@ -63,11 +72,13 @@ class DBWriteProcessor {
   public:
     DBWriteProcessor(byte fileMode);
     bool createList(String listName, bool isCompact = false);
+    bool createTimedList(String listName);
     bool deleteList(String listName);
     bool deleteAllLists();
     int updateRecords(String listName , String selector,JsonObject* jsonObject);
     int deleteRecords(String listName , String selector);
     bool addRecord(String listName, JsonObject* jsonObject);
+    int addRecords(String listName, JsonArray documents);
     int importList(String listName, String filePath, bool isCompact);
     int importAll(String filePath);
     void setMaxRecords(int maxRecords);

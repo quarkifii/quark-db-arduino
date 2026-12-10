@@ -12,9 +12,10 @@ API and usage details can be found [here](/API.md)
 
 * Create, add, find (with `$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$eleMatch` and json paths into nested objects and arrays such as `person.age`, `scores[0]`, `a[0].b[5].c.f`), update and delete JSON documents in named lists
 * Aggregate functions `MAX`, `MIN`, `SUM`, `AVG` and `COUNT` over the matching documents, optionally grouped by another element (`getAggregate`, `getAggregateByGroup`, `.aggregate(..).groupBy(..)`)
+* **Timestamp series lists** for IoT data: `createTimedList("temps")` keeps records sorted and unique by their `_ts` (epoch milliseconds) key, with time range queries in ascending or descending order (`find({}).range(start, end, -1)`). See [Timestamp Series Lists](/API.md#timestamp-series-lists)
 * Same operations from a sketch (API) or from the serial monitor (`QUARKDB>` command line)
 * Lists stored as JSON lines, or *compact* lists stored as MessagePack
-  (ArduinoJson `serializeMsgPack()`) for a smaller flash footprint, chosen per list
+  (ArduinoJson `serializeMsgPack()`) for a smaller flash footprint, chosen per list (`createList("compact", true)`)
 * Export / import a list to / from a JSON lines or compact file (`exportList`, `importList`)
 * Back up and restore the whole database in one file (`exportAll`, `importAll`),
   validated with a checksum before anything is replaced
@@ -78,19 +79,19 @@ See [API and CLI commands](/API.md).
 See [examples](examples) folder:
 
 * `basic-api`, `basic-filter-data`, `advanced-filter-data`: create, add, find, update and delete through the API
+* `compact-api`: compact lists (`createList(name, true)`)
+* `export-data`, `import-data`: exporting and importing lists and archives
+* `cloud-sync`: cloud backup over MQTT
 * `aggregate-data`: MAX, MIN, SUM, AVG and COUNT through the API
 * `aggregate-data-groupby`: the same aggregates grouped by an element
+* `timestamp-series-write`, `timestamp-series-read`, `timestamp-series-commandline`: timestamp series lists (`createTimedList(name)`): write and read APIs, and the same over the prompt
 * `commandline`: every `QUARKDB>` command for the serial monitor, including the aggregate and group by chains
 
 ## Tests
 
-Host unit tests (no board needed) live in the [test](test) folder, see
-[test/README.md](test/README.md).
-
-## Tests
-
 Host unit tests (no board needed) live in [test](test); `./run_tests.sh`
-runs everything and `./run_tests.sh --cloud` runs the cloud backup tests.
+runs everything and `./run_tests.sh --cloud` runs the cloud backup tests. See
+[test/README.md](test/README.md).
 
 ## More Information
 

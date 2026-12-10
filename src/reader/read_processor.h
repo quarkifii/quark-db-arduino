@@ -20,7 +20,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//Reader interface
+// Reader interface. Checks the list name, recovers interrupted rewrites,
+// and dispatches reads to either the format-aware streaming reader (plain
+// JSON and compact MessagePack lists) or DBTimestampListReader (timestamp
+// series lists).
 #ifndef QUARK_DB_READ_H
 #define QUARK_DB_READ_H
 #include <Arduino.h>
@@ -28,6 +31,7 @@
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
 #include "list_reader.h"
+#include "timestamp_list_reader.h"
 #include "../writer/list_writer.h"
 #include "../aggregate/aggregate_processor.h"
 
@@ -41,6 +45,8 @@ class DBReadProcessor {
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
     DBAggregateProcessor* dbAggregate;
+    DBTimestampListReader* timestampReader;
+    bool prepareListRead(String* listName);
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
     int queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows);
     bool innerObjectParse(JsonPair kvx,JsonVariant jsonCheckObject);
@@ -62,6 +68,9 @@ class DBReadProcessor {
     int exportAll(String filePath);
     int getAggregate(String listName, String selector, String element, int aggregateType, double* result);
     int getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDoc);
+    int getRecordsInRange(String listName, String selector, long long startTime, long long endTime,
+                          bool ascending, JsonDocument* resultDoc, int limitRows);
+    bool isTimestampList(String listName);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);
     void setMaxListCount(int maxListCount);

@@ -44,37 +44,56 @@ DBReadProcessor::DBReadProcessor(byte fileMode) {
   dbUtils = new DBUtils();
   dbFilter = new DBFilterProcessor();
   dbAggregate = new DBAggregateProcessor();
+  timestampReader = new DBTimestampListReader(dbUtils, dbFilter);
+}
+
+// Trims the list name, validates it, recovers any interrupted rewrite, and
+// checks that the list file exists.
+bool DBReadProcessor::prepareListRead(String* listName) {
+  listName->trim();
+  if (!dbUtils->validateListName(listName->c_str())) {
+    return false;
+  }
+  dbUtils->recoverList(*listName);
+  return SPIFFS.exists(dbUtils->getListFileName(*listName));
 }
 
 //Get record count
 int DBReadProcessor::getRecordCount(String listName) {
+  if (!prepareListRead(&listName)) {
+    return -1;
+  }
+  if (dbUtils->isTimestampList(listName)) {
+    return timestampReader->countRecords(listName, NULL);
+  }
   return this->queryJsonCount(listName);
 }
 
-//Get records in json Array
-int DBReadProcessor::getRecords(String listName, String filter, JsonDocument* resultDoc, int limitRows) {
+//Get records in json Array. A timestamp list returns them in ascending
+//"_ts" order, any other list in insertion order.
+int DBReadProcessor::getRecords(String listName, String selector, JsonDocument* resultDoc, int limitRows) {
   JsonDocument filterDoc;
-  DeserializationError error = deserializeJson(filterDoc, filter);
-  if (error) {
-    Serial.println("ERROR: Invalid filter->" + filter);
+  if (deserializeJson(filterDoc, selector)) {
+    Serial.println("ERROR: Invalid filter->" + selector);
     return -1;
   }
-  return this->queryJson(listName, &filterDoc, resultDoc , limitRows);
+  if (!prepareListRead(&listName)) {
+    return -1;
+  }
+  if (dbUtils->isTimestampList(listName)) {
+    return timestampReader->getRecords(listName, filterDoc.as<JsonObject>(), resultDoc, limitRows);
+  }
+  return this->queryJson(listName, &filterDoc, resultDoc, limitRows);
 }
 
 
 //Get records in json Array. Works for JSON and compact lists alike: the
 //reader hands out every record as a JsonDocument whatever the file format.
 int DBReadProcessor::queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows) {
-  listName.trim();
-  if (!dbUtils->validateListName(listName.c_str())) {
+  if (!prepareListRead(&listName)) {
     return -1;
   }
-  dbUtils->recoverList(listName);
   String fileName = dbUtils->getListFileName(listName);
-  if (!SPIFFS.exists(fileName)) {
-    return -1;
-  }
   DBListReader reader;
   if (!reader.open(fileName, maxRecordSize)) {
     Serial.println("Error opening file for reading");
@@ -316,6 +335,31 @@ int DBReadProcessor::exportListRecords(String listName, DBListWriter* writer) {
   return count;
 }
 
+//Get records of a timestamp list whose "_ts" lies strictly between
+//startTime and endTime, ordered by "_ts" ascending or descending.
+//Fails (-1) on a list that is not timestamp enabled.
+int DBReadProcessor::getRecordsInRange(String listName, String selector, long long startTime, long long endTime,
+                                       bool ascending, JsonDocument* resultDoc, int limitRows) {
+  JsonDocument filterDoc;
+  if (deserializeJson(filterDoc, selector)) {
+    Serial.println("ERROR: Invalid filter->" + selector);
+    return -1;
+  }
+  if (!prepareListRead(&listName)) {
+    return -1;
+  }
+  if (!dbUtils->isTimestampList(listName)) {
+    Serial.println("ERROR: Not a timestamp list ->" + listName);
+    return -1;
+  }
+  return timestampReader->getRecordsInRange(listName, filterDoc.as<JsonObject>(), startTime, endTime, ascending, resultDoc, limitRows);
+}
+
+//True when the list exists and is timestamp enabled
+bool DBReadProcessor::isTimestampList(String listName) {
+  return prepareListRead(&listName) && dbUtils->isTimestampList(listName);
+}
+
 // Exports a list to a file, as JSON lines or in the compact format. The
 // target file is overwritten; a partially written file is removed on error.
 // Returns the number of records exported, or -1 on error.
@@ -365,6 +409,7 @@ int DBReadProcessor::measureListSection(DBArchiveEntry* entry) {
     return -1;
   }
   entry->compact = reader.isCompact();
+  entry->timestamp = dbUtils->isTimestampList(entry->name);
   entry->recordCount = 0;
   uint32_t sectionSize = 0;
   JsonDocument record;
@@ -522,6 +567,8 @@ String DBReadProcessor::getListNames() {
     lists = lists + "\n" + names[i];
     if (dbUtils->isCompactList(names[i])) {
       lists = lists + " [compact]";
+    } else if (dbUtils->isTimestampList(names[i])) {
+      lists = lists + " [timestamp]";
     }
   }
   return lists;

@@ -76,12 +76,25 @@ String WriteCommandParser::processUpdate(String listName, String updateCommand) 
   }
    return "Results Updated Count [" + String(status)  +  "]";
 }
-// Process list add element to the db
+// Process list add element to the db. An array adds its objects best
+// effort and reports how many were stored.
 String WriteCommandParser::processAdd(String listName, String json) {
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, json);
   if (error) {
     return "ERROR: Invalid json->" + json;
+  }
+  if (doc.is<JsonArray>()) {
+    JsonArray documents = doc.as<JsonArray>();
+    int total = (int)documents.size();
+    if (total == 0) {
+      return "ERROR: Empty array->" + json;
+    }
+    int stored = writeProcessor->addRecords(listName, documents);
+    if (stored <= 0) {
+      return "Failed to add into ->" + listName;
+    }
+    return String(stored == total ? "Successfully" : "Partially") + " added " + String(stored) + "/" + String(total) + " to ->" + listName;
   }
   JsonObject jsonObj = doc.as<JsonObject>();
 
@@ -101,6 +114,19 @@ String WriteCommandParser::processCreate(String listName, bool isCompact) {
   bool status = writeProcessor->createList(listName, isCompact);
   if (status) {
     return "Successfully created ->" + listName + (isCompact ? " [compact]" : "");
+  } else {
+    return "Failed to create ->" + listName;
+  }
+}
+// Process timestamp list addition in the db
+String WriteCommandParser::processCreateTimedList(String listName) {
+  listName.trim();
+  if (!dbUtils->validateListName(listName.c_str())) {
+    return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
+  }
+  bool status = writeProcessor->createTimedList(listName);
+  if (status) {
+    return "Successfully created ->" + listName + " [timestamp]";
   } else {
     return "Failed to create ->" + listName;
   }
@@ -144,18 +170,40 @@ String WriteCommandParser::processCreateCommand(String command) {
   }
   return processCreate(listName, isCompact);
 }
-// db.delete("list")
-String WriteCommandParser::processDeleteCommand(String command) {
+String WriteCommandParser::parseSingleListNameCommand(String command, String* listName) {
   String values[1];
   bool quoted[1];
   int count = CommandUtils::parseArguments(command, values, quoted, 1);
+  if (count < 0) {
+    return "ERROR:Use valid command";
+  }
   if (count < 1 || !quoted[0]) {
     return "ERROR:Enclose list name in double quotes(\")";
   }
-  String listName = values[0];
-  listName.trim();
-  if (listName.length() == 0) {
+  *listName = values[0];
+  listName->trim();
+  if (listName->length() == 0) {
     return "ERROR:Empty List Name ->" + command;
+  }
+  return "";
+}
+
+// db.createTimedList("list")
+String WriteCommandParser::processCreateTimedListCommand(String command) {
+  String listName;
+  String error = parseSingleListNameCommand(command, &listName);
+  if (error != "") {
+    return error;
+  }
+  return processCreateTimedList(listName);
+}
+
+// db.delete("list")
+String WriteCommandParser::processDeleteCommand(String command) {
+  String listName;
+  String error = parseSingleListNameCommand(command, &listName);
+  if (error != "") {
+    return error;
   }
   return processDeleteList(listName);
 }

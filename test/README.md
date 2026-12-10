@@ -55,7 +55,7 @@ To use a different image or volume name, set `QUARKDB_TEST_IMAGE` or
 | Mock | Provides |
 |------|----------|
 | `mocks/Arduino.h` | `String` (Arduino semantics on top of `std::string`), `Print`, `Printable`, `Stream`, `byte`, `delay`, `millis`, a `HardwareSerial Serial` double and an `EspClass ESP` double for heap statistics (`getFreeHeap`, `getMaxFreeBlockSize`, `getMaxAllocHeap`) and `random()` |
-| `mocks/FS.h` | `fs::File`, `fs::Dir` and an in-memory `SPIFFS` (`exists/open/remove/openDir`, ESP32 `open("/")` + `openNextFile`) |
+| `mocks/FS.h` | `fs::File` (`read/write/seek/position/size`), `fs::Dir` and an in-memory `SPIFFS` (`exists/open/remove/rename/openDir`, ESP32 `open("/")` + `openNextFile`) |
 | `mocks/SPIFFS.h`, `mocks/SPI.h` | Thin shims so the ESP32 includes compile |
 | `mocks/WString.h`, `mocks/Print.h`, `mocks/Stream.h` | Forward to `Arduino.h` for third-party headers that include the core headers directly |
 | `mocks/PubSubClient.h` | In-memory double of [PubSubClient](https://github.com/knolleary/pubsubclient) 2.8 with the same public API: records publishes, enforces the real buffer-size rule, tracks subscriptions and connection state, and delivers injected messages to the callback |
@@ -84,6 +84,8 @@ SPIFFS.rename(from, to);              // SPIFFS rules: fails if `to` exists
 SPIFFS.failWriteAfter(n);             // "flash full": only n more bytes can be written
 SPIFFS.unlimitedWrites();             // lift the write limit again
 SPIFFS.failRename();                  // make every rename() fail (failRename(false) clears)
+SPIFFS.bytesRead(path);               // bytes read from a file since reset()/resetStats()
+SPIFFS.resetStats();                  // zero the read counters
 ESP.setFreeHeap(bytes);               // free heap the library sees (largest block = same)
 ESP.setFreeHeap(bytes, largestBlock); // ... with a fragmented heap
 ESP.reset();                          // back to 40000 bytes, a typical ESP8266
@@ -112,10 +114,11 @@ sections, trailer / table, stage sections, trailer, commit).
 
 `unit/test_helpers.h` has the `QuarkDBTest` fixture: a fresh FS and an
 initialised `QuarkDB db` for every test, plus `add()`, `update()`,
-`seedPeople()`, `findNames()`, `compactHeader()`, and `frame()` helpers
+`seedPeople()`, `findNames()`, `compactHeader()`, `frame()`, and `tsMarkerPath()` / `tsState()` helpers
 (`seedPeople()` is also the data set behind the aggregate tests; its records are
 listed at the top of `unit/quarkdb_aggregate_test.cpp`; `compactHeader()` / `frame()`
-build the bytes of a compact list file by hand). `unit/cloud_test_helpers.h` adds
+build the bytes of a compact list file by hand, and `tsMarkerPath()` / `tsState()`
+build the `.ts` marker path and cached state). `unit/cloud_test_helpers.h` adds
 the `CloudSyncTest` fixture used by the cloud backup tests: a mocked
 `PubSubClient` wired to the DB through `QuarkMqttTransport`, a
 `QuarkSyncConfig` with a topic pair, and helpers to read what the device
@@ -126,24 +129,35 @@ a published `mid`, `snapshotJson()` adds the `crc`/`count` of everything
 sent since chunk 0 to the last chunk, with overrides for negative tests), to inspect the sync state (`inst()`,
 `seq()`, `state()`, `pending()`, `oplogLines()`) and to `reboot()`.
 
+## Library layout (what the tests exercise)
+
+| Class | Role |
+|-------|------|
+| `DBReadProcessor` / `DBWriteProcessor` | Facades used by `QuarkDB` and the CLI. Validate the list name, recover an interrupted rewrite, check the list exists, then dispatch to the format-aware streaming reader/writer (plain JSON and compact MessagePack) or to `DBTimestampListReader` / `DBTimestampListWriter` for timestamp lists. `DBWriteProcessor` also owns list lifecycle (`createList`/`createTimedList`/`deleteList`, `.ts` marker file). |
+| `DBBaseListReader` (abstract) | Common line-oriented reading for timestamp lists: `nextRecordLine()`, `matches()`, `countRecords()`, result array building. |
+| `DBTimestampListReader` | A record needs a valid `_ts` plus another field; `_ts` order, `getRecordsInRange()`, `countRecords()` from the cached state when it matches the file |
+| `DBBaseListWriter` (abstract) | Common line-oriented writing for timestamp lists: `appendLines()`, the crash-safe `beginRewrite()`/`commitRewrite()` pair, `rewriteMatches()` (drop or replace matches), `countMatches()`, `allowedNewRecords()`. |
+| `DBTimestampListWriter` | `_ts` validation and `_ts`-first serialisation, sort + merge insert with capacity, keep-`_ts` and move-`_ts` updates, the cached list state in the marker |
+
 ## Layout
 
 | File | Covers |
 |------|--------|
 | `unit/quarkdb_crud_test.cpp` | Public API: init, create/delete list, add, count, find (all operators, dot paths, `$eleMatch`, limits), update, delete, FS failure paths, and an end-to-end flow |
 | `unit/compact_list_test.cpp` | Compact lists (`createList(name, true)`): header and frame bytes, every CRUD operation, JSON and compact lists side by side, old header-less files, corrupt and torn frames, power loss, and `db.create(name, true)` / `show lists` on the CLI |
+| `unit/timestamp_list_test.cpp` | Timestamp lists: `createTimedList(name)` and the marker file, `_ts` validation (every invalid format, 0 and 2^53-1 boundaries), sorted storage with `_ts` first, replacement on equal `_ts`, ordered reads, exclusive time ranges (ascending/descending, limits, empty/reversed/open intervals, >255 records), the three update modes (keep `_ts`, move single match, refuse several matches), refusal of `_ts`-only records on add/batch/update and of `_ts`-only stored lines, the cached state in the marker (content after each operation, appends reading at most one byte, rebuild after torn/edited files and empty/corrupt/old-version markers), max records on single/batch adds (replacements vs new records, lowered limits, zero), batch `addRecords()`, a randomised model check of the sorted-unique-bounded invariant, and a logging scenario |
 | `unit/import_export_test.cpp` | `exportList`/`importList` in both formats, `exportAll`/`importAll` archives (table of contents, checksum, truncation, corruption, the `__QUARKDB_MAX_EXPORT_LISTS__` limit, stale rewrite files, rollback on full flash / failed rename / power loss), `removeAllLists`, and the matching CLI commands |
 | `unit/memory_planning_test.cpp` | Memory planning: streaming operations handle 100 KB+ lists with a small (mocked) heap; `importList` loads the whole file and is refused up front (nothing staged) when it does not fit; `importAll` loads one list section at a time, planning for the largest section only, with contiguous byte ranges in the table; fragmented heap; empty files; 60 KB records; records above a lowered max record size are skipped but never dropped; CLI `set max_record_size` |
-| `unit/list_limit_test.cpp` | `setMaxListCount` / `set max_list_count=`: default, clamping to `__QUARKDB_MAX_EXPORT_LISTS__`, enforcement on `createList`, `importList`, `importAll` and `exportAll` |
+| `unit/list_limit_test.cpp` | `setMaxListCount` / `set max_list_count=`: default, clamping to `__QUARKDB_MAX_EXPORT_LISTS__`, enforcement on `createList`, `createTimedList`, `importList`, `importAll` and `exportAll` |
 | `unit/quarkdb_aggregate_test.cpp` | Public API: `getAggregate()` (value and `double*` forms) and `getAggregateByGroup()`: every type, selectors, json paths (`a.b`, `a[0]`, `a.0`), skipped records (missing, null, non-numeric, non-scalar group key), empty/no-match lists, two decimal rounding and single precision noise, large values, group ordering and value types, every error path |
 | `unit/aggregate_processor_test.cpp` | `DBAggregateProcessor` and `DBAggregateGroups` in isolation: type names, validity boundaries, `roundValue`/`isIntegral`/`formatNumber`, accumulation and grouping rules |
-| `unit/filter_processor_test.cpp` | `DBFilterProcessor` matching rules in isolation, including bracket paths |
-| `unit/command_parser_test.cpp` | The `QUARKDB>` serial CLI end to end: the `CommandParser` entry point dispatching to `ReadCommandParser` (find, count, exportList, exportAll, the `find(..).aggregate(..).groupBy(..)` chain) and `WriteCommandParser` (create, add, update, delete, importList, importAll), with every error message |
+| `unit/filter_processor_test.cpp` | `DBFilterProcessor` matching rules in isolation, including bracket paths and exact comparison of epoch millisecond values |
+| `unit/command_parser_test.cpp` | The `QUARKDB>` serial CLI end to end: the `CommandParser` entry point dispatching to `ReadCommandParser` (find, count, exportList, exportAll, `find(..).range(..)` and `find(..).aggregate(..).groupBy(..)` chains) and `WriteCommandParser` (create, createTimedList, add, array `add([...])`, update, delete, importList, importAll), `show lists` marking `[compact]` / `[timestamp]`, with every error message |
 | `unit/command_utils_test.cpp` | `CommandUtils` text helpers in isolation: command shape checks, list name / json extraction, `findClosingParen()` with strings and nesting, quoted/bare argument splitting |
-| `unit/db_utils_test.cpp` | List-name, digit, and file-path validation, `navigateJsonPath()` for every supported and malformed path form |
+| `unit/db_utils_test.cpp` | List-name, digit, and file-path validation, `navigateJsonPath()`, `_ts` validation, fast line timestamp parser, `_ts`-first serialisation, CLI timestamp text parsing |
 | `unit/load_limits_test.cpp` | Load and resource limits: 2 KB documents and 300 records of max size, the heap headroom check (`DBMemoryUtils::hasHeapRoom()`) refusing large records, fragmented heaps and aggregate groups on every scanning operation, recovery once heap is back, and the 64 character json path limit in the API and CLI |
 | `unit/mock_fs_test.cpp` | Checks that the mock filesystem behaves correctly |
-| `unit/power_loss_test.cpp` | Crash safety: power cut while writing `.tmp`, before or during the remove of `.jsonl` (including a half-erased file), during recovery, and mid-append, plus recovery on every operation |
+| `unit/power_loss_test.cpp` | Crash safety: power cut while writing `.tmp`, before or during the remove of `.jsonl` (including a half-erased file), during recovery, and mid-append, plus recovery on every operation; the same for timestamp list inserts/updates, for the marker file during create/delete, and for the cached state around an append and a rewrite install |
 | `unit/cloud_mqtt_mock_test.cpp` | Checks that the PubSubClient mock behaves like the real client where the library depends on it |
 | `unit/cloud_transport_test.cpp` | `QuarkMqttTransport` over the mock, payload limit from the client buffer, MQTT topic filter matching |
 | `unit/cloud_oplog_test.cpp` | Per list sync enable/disable, oplog entries for every write path (API and CLI), sequence numbers, persistence across reboots and power loss, rollover at `maxOplogBytes`, tombstones of deleted lists |
@@ -222,11 +236,15 @@ and in `src/sync/sync_manager.h`.
   `deleteRecords()` all return `-1` for a missing or invalid list, a bad
   selector, or a filesystem error.
 - **TBD stubs.** `removeRecords()` returns `false` and `getDBStat()`
-  returns `nullptr` until they're implemented. The processor
-  `setMaxRecords()` stores the value but doesn't enforce it yet, and
-  `setMaxRecordSize()` is enforced for compact lists only. The test build
-  doesn't use `--gc-sections`, so any declared-but-undefined method that
-  gets called fails the build.
+  returns `nullptr` until they're implemented. `setMaxRecordSize()` is
+  enforced for compact lists and imports only. The test build doesn't use
+  `--gc-sections`, so any declared-but-undefined method that gets called
+  fails the build.
+- **Max records is enforced on add (plain and timestamp lists).** `addRecord()` fails and `addRecords()`
+  stores only what fits once a plain or timestamp list holds `maxRecords` records. A
+  timestamp batch is sorted and de-duplicated first; replacements of a stored
+  `_ts` never need room, new records are admitted in `_ts` order while there
+  is room. The CLI `set max_records=` reaches the processors too.
 - **Update replaces.** `updateRecords()` replaces the whole document instead
   of merging fields. The tests treat this as intended behaviour.
 - **Sync files.** A synced list has `/__quarkdb__/<list>.sync` (instance
@@ -274,12 +292,42 @@ and in `src/sync/sync_manager.h`.
   aggregates. Aggregate and group by paths are limited to
   `__QUARKDB_MAX_JSON_PATH_LEN__` (64) characters. Malformed paths (`a..b`, `.a`, `a.`, `a[`, `a[x]`, `a[-1]`) and
   indexes longer than 9 digits match nothing instead of erroring.
-- **Not fixed yet:** the classes never free the helpers they create with
-  `new` (see `docker/lsan.supp`).
+- **Timestamp lists.** `createTimedList(name)` adds the marker file
+  `/__quarkdb__/<list>.ts` next to `<list>.jsonl`; its presence is what makes
+  the list timestamp enabled (`isTimestampList()`). The marker is written
+  before the data file and removed after it, and `createList()` / `createTimedList()` removes a
+  stale marker, so a power cut in between never changes what a list is.
+  Records must carry a root `_ts` integer in `[0, 2^53-1]` and at least one
+  other field (a `_ts`-only object is refused on add and update, and a
+  `_ts`-only stored line is not a record); they are stored with `_ts` as the
+  first key, sorted, and unique (`addRecord()` with an existing `_ts`
+  replaces). The marker caches the list state `{"count","last","size"}`
+  (`DBUtils::read/write/clearTimestampState()`); it is trusted only while
+  the list file has the cached size, written *before* an append with the
+  values the append reaches, and cleared before a rewrite installs and
+  written exactly after (`DBTimestampListWriter::commitRewrite()`), so a
+  stale state can only overstate the list. A record newer than the stored
+  ones is appended reading at most one byte of the list file (the
+  `bytesRead()` hook checks this); anything else goes through the
+  crash-safe rewrite. `getRecordCount()` answers from the state when it
+  matches the file and never repairs it. Reads return
+  `_ts` order; range queries are exclusive on both ends and stop reading at
+  the first record past `endTime`; descending results are read back through
+  the byte offsets of the matching lines (`File::position()` + `seek()`).
+  `updateRecords()` without `_ts` in the update object rewrites every match in
+  place keeping its `_ts`; with a valid `_ts` it first counts the matches and
+  refuses more than one (`-1`, nothing written), otherwise the match is
+  stored once at the new `_ts`. Lines without a valid `_ts` are skipped by
+  reads/counts and dropped by the next rewrite.
+- **Timestamps are `long long`.** `long` is 32 bits on ESP8266/ESP32 and cannot
+  hold epoch milliseconds, so every timestamp parameter is `long long`; the
+  filter compares numbers as `double` so 1 ms apart timestamps stay distinct.
 - **Source layout.** `src/command/command_parser.cpp` is only the `QUARKDB>`
   entry point: it recognises the command and hands it to
-  `command/reader/read_parser.cpp` (find, count, exportList, exportAll, aggregates) or
-  `command/writer/write_parser.cpp` (create, add, update, delete, importList, importAll), with the
+  `command/reader/read_parser.cpp` (find, range, count, exportList, exportAll, aggregates) or
+  `command/writer/write_parser.cpp` (create, createTimedList, add, update, delete, importList, importAll), with the
   text helpers both need in `command/command_utils.cpp`. Likewise
   `utils/db_utils.cpp` holds names, files and json paths while
   `utils/memory_utils.cpp` holds heap planning, headroom, and input size limits.
+- **Not fixed yet:** the classes never free the helpers they create with
+  `new` (see `docker/lsan.supp`).

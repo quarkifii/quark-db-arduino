@@ -35,9 +35,12 @@ class ReadCommandParser {
     DBUtils* dbUtils;
     DBReadProcessor* readProcessor;
     String processGet(String listName , String filter);
+    String processGetRange(String listName , String filter, long long startTime, long long endTime, bool ascending);
+    String processRangeChain(String listName , String filter, String chain);
     String processAggregateChain(String listName , String filter, String chain);
     String processAggregate(String listName , String filter, String element, int aggregateType);
     String processAggregateByGroup(String listName , String filter, String element, String groupByElement, int aggregateType);
+    String recordsRetrievedMessage(int total);
   public:
     ReadCommandParser();
     void init(DBReadProcessor* readProcessor);

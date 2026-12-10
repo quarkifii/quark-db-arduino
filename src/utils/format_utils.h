@@ -68,6 +68,7 @@
 
 #define QUARKDB_ARCHIVE_END 'E'
 #define QUARKDB_ARCHIVE_FLAG_COMPACT 0x01
+#define QUARKDB_ARCHIVE_FLAG_TIMESTAMP 0x02
 #define QUARKDB_ARCHIVE_NAME_LEN 12
 #define QUARKDB_ARCHIVE_ENTRY_LEN 26
 #define QUARKDB_ARCHIVE_TABLE_OFFSET (QUARKDB_MAGIC_LEN + 2)
@@ -92,10 +93,11 @@ extern const uint8_t QUARKDB_ARCHIVE_MAGIC[QUARKDB_MAGIC_LEN];
 // One table of contents entry of an archive
 struct DBArchiveEntry {
   String name;
-  bool compact;
-  uint32_t start;
-  uint32_t end;
-  uint32_t recordCount;
+  bool compact = false;
+  bool timestamp = false;
+  uint32_t start = 0;
+  uint32_t end = 0;
+  uint32_t recordCount = 0;
 };
 
 class DBFormatUtils {

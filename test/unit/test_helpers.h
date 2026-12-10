@@ -45,7 +45,7 @@ inline std::string newPath(const std::string& listName) {
   return "/__quarkdb__/" + listName + ".new";
 }
 
-// Header every compact list file starts with (see src/format/list_format.h)
+// Header every compact list file starts with (see src/utils/format_utils.h)
 inline std::string compactHeader() {
   return std::string("\xC1QDBC\x01", 6);
 }
@@ -56,6 +56,17 @@ inline std::string frame(const std::string& payload) {
   len.push_back(static_cast<char>(payload.size() & 0xFF));
   len.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
   return len + payload + len;
+}
+
+// Marker file that makes a list timestamp enabled and caches its state
+inline std::string tsMarkerPath(const std::string& listName) {
+  return "/__quarkdb__/" + listName + ".ts";
+}
+
+// The state a timestamp list's marker should hold for a list file of the
+// given content
+inline std::string tsState(int count, long long last, size_t size) {
+  return "{\"count\":" + std::to_string(count) + ",\"last\":" + std::to_string(last) + ",\"size\":" + std::to_string(size) + "}\r\n";
 }
 
 // Resets the mocked SPIFFS and Serial and gives every test an initialised DB.

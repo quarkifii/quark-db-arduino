@@ -20,7 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-
 // Record readers implementation (see list_reader.h)
 #include "list_reader.h"
 #include "../utils/format_utils.h"

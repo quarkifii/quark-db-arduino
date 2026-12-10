@@ -32,6 +32,7 @@ class WriteCommandParser {
   private:
     DBUtils* dbUtils;
     DBWriteProcessor* writeProcessor;
+    String parseSingleListNameCommand(String command, String* listName);
   public:
     WriteCommandParser();
     void init(DBWriteProcessor* writeProcessor);
@@ -39,8 +40,10 @@ class WriteCommandParser {
     String processUpdate(String listName , String updateCommand);
     String processDelete(String listName, String filter);
     String processCreate(String listName, bool isCompact = false);
+    String processCreateTimedList(String listName);
     String processDeleteList(String listName);
     String processCreateCommand(String command);
+    String processCreateTimedListCommand(String command);
     String processDeleteCommand(String command);
     String processImportList(String command);
     String processImportAll(String command);

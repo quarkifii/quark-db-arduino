@@ -20,7 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-
 // Record writers: DBListWriter writes records to a list file in either
 // format; DBHashPrint forwards writes to another Print while hashing them,
 // used to checksum an archive as it is written. The formats themselves are

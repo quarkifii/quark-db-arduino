@@ -60,18 +60,69 @@ String ReadCommandParser::processFind(String listName, String command) {
     return json;
   }
   String chain = command.substring(close + 1);
+  if (chain.startsWith(".range(")) {
+    return processRangeChain(listName, json, chain);
+  }
   chain.trim();
   if (chain.length() == 0) {
     return processGet(listName, json);
   }
+  if (chain.startsWith(".range") || chain.startsWith(". ")) {
+    return "ERROR:Use valid command";
+  }
   return processAggregateChain(listName, json, chain);
+}
+
+// Parses .range(startTimeInMs, endTimeInMs[, order]) after find(..)
+String ReadCommandParser::processRangeChain(String listName, String filter, String chain) {
+  int open = chain.indexOf("(");
+  int close = CommandUtils::findClosingParen(chain, open);
+  if (close < 0) {
+    return "ERROR:Use valid command";
+  }
+  String tail = chain.substring(close + 1);
+  tail.trim();
+  if (tail.length() > 0) {
+    return "ERROR:Use valid command";
+  }
+  String rangeArgs = chain.substring(open + 1, close);
+  String parts[3];
+  int partCount = 0;
+  int from = 0;
+  while (partCount < 3) {
+    int comma = rangeArgs.indexOf(",", from);
+    parts[partCount] = comma < 0 ? rangeArgs.substring(from) : rangeArgs.substring(from, comma);
+    parts[partCount].trim();
+    partCount++;
+    if (comma < 0) {
+      break;
+    }
+    from = comma + 1;
+    if (partCount == 3) {
+      return "ERROR:range takes startTimeInMs, endTimeInMs and an optional order (1 or -1)";
+    }
+  }
+  long long startTime = 0;
+  long long endTime = 0;
+  if (partCount < 2 || !dbUtils->parseTimestampText(parts[0].c_str(), &startTime) || !dbUtils->parseTimestampText(parts[1].c_str(), &endTime)) {
+    return "ERROR:range takes startTimeInMs, endTimeInMs and an optional order (1 or -1)";
+  }
+  bool ascending = true;
+  if (partCount == 3) {
+    if (parts[2] == "-1") {
+      ascending = false;
+    } else if (parts[2] != "1") {
+      return "ERROR:range order must be 1 (ascending) or -1 (descending) ->" + parts[2];
+    }
+  }
+  return processGetRange(listName, filter, startTime, endTime, ascending);
 }
 // Parses .aggregate("MAX" , "age") optionally followed by .groupBy("location")
 String ReadCommandParser::processAggregateChain(String listName, String filter, String chain) {
   const String aggregateUsage = "aggregate(\"MAX|MIN|SUM|AVG|COUNT\" , \"element\")";
   const String groupByUsage = "groupBy(\"element\")";
   if (!chain.startsWith(".aggregate")) {
-    return "ERROR:Only ." + aggregateUsage + " can follow find(..) ->" + chain;
+    return "ERROR:Only ." + aggregateUsage + " or .range(startTimeInMs, endTimeInMs[, order]) can follow find(..) ->" + chain;
   }
   String rest = chain.substring(String(".aggregate").length());
   rest.trim();
@@ -167,6 +218,24 @@ String ReadCommandParser::processGet(String listName, String filter) {
   }
   serializeJsonPretty(resultDocument, Serial);
   Serial.println("");
+  return recordsRetrievedMessage(total);
+}
+// Process list get within a time range from a timestamp list
+String ReadCommandParser::processGetRange(String listName, String filter, long long startTime, long long endTime, bool ascending) {
+  if (!readProcessor->isTimestampList(listName)) {
+    return "ERROR: Not a timestamp list->" + listName;
+  }
+  JsonDocument resultDocument;
+  int total = readProcessor->getRecordsInRange(listName, filter, startTime, endTime, ascending, &resultDocument, maxRecords);
+  if (total == -1) {
+    return "ERROR: Could not read list";
+  }
+  serializeJsonPretty(resultDocument, Serial);
+  Serial.println("");
+  return recordsRetrievedMessage(total);
+}
+// Summary line printed after the records of a find
+String ReadCommandParser::recordsRetrievedMessage(int total) {
   int resCount = total;
   if(total > maxRecords) {
      resCount = maxRecords;

@@ -25,6 +25,8 @@
 #include "filter_processor.h"
 #include <ArduinoJson.h>
 
+// Numbers are compared as double: float cannot tell apart values such as
+// epoch millisecond timestamps that differ by less than ~131 ms
 template<typename T>
 bool filterLine(JsonVariant jsonCheckObject, JsonPair kv) {
   if (jsonCheckObject.is<T>() && kv.value().as<T>() == jsonCheckObject.as<T>()) {
@@ -41,32 +43,32 @@ DBFilterProcessor::DBFilterProcessor() {
 //Parse internal object in recursive support
 bool DBFilterProcessor::innerObjectParse(JsonPair kvx, JsonVariant jsonCheckObject) {
   bool innerMismatch = false;
-  if (String(kvx.key().c_str()) == "$eq" && kvx.value().is<float>()) {
-    innerMismatch = filterLine<float>(jsonCheckObject, kvx);
+  if (String(kvx.key().c_str()) == "$eq" && kvx.value().is<double>()) {
+    innerMismatch = filterLine<double>(jsonCheckObject, kvx);
   } else if (String(kvx.key().c_str()) == "$eq" && kvx.value().is<String>()) {
     innerMismatch = filterLine<String>(jsonCheckObject, kvx);
   } else if (String(kvx.key().c_str()) == "$eq" && kvx.value().is<bool>()) {
     innerMismatch = filterLine<bool>(jsonCheckObject, kvx);
-  } else if (String(kvx.key().c_str()) == "$gt" && kvx.value().is<float>()) {
-    if (jsonCheckObject.is<float>() && kvx.value().as<float>() < jsonCheckObject.as<float>()) {
+  } else if (String(kvx.key().c_str()) == "$gt" && kvx.value().is<double>()) {
+    if (jsonCheckObject.is<double>() && kvx.value().as<double>() < jsonCheckObject.as<double>()) {
       innerMismatch = false;
     } else {
       innerMismatch = true;
     }
-  } else if (String(kvx.key().c_str()) == "$lt" && kvx.value().is<float>()) {
-    if (jsonCheckObject.is<float>() && kvx.value().as<float>() > jsonCheckObject.as<float>()) {
+  } else if (String(kvx.key().c_str()) == "$lt" && kvx.value().is<double>()) {
+    if (jsonCheckObject.is<double>() && kvx.value().as<double>() > jsonCheckObject.as<double>()) {
       innerMismatch = false;
     } else {
       innerMismatch = true;
     }
-  } else if (String(kvx.key().c_str()) == "$gte" && kvx.value().is<float>()) {
-    if (jsonCheckObject.is<float>() && kvx.value().as<float>() <= jsonCheckObject.as<float>()) {
+  } else if (String(kvx.key().c_str()) == "$gte" && kvx.value().is<double>()) {
+    if (jsonCheckObject.is<double>() && kvx.value().as<double>() <= jsonCheckObject.as<double>()) {
       innerMismatch = false;
     } else {
       innerMismatch = true;
     }
-  } else if (String(kvx.key().c_str()) == "$lte" && kvx.value().is<float>()) {
-    if (jsonCheckObject.is<float>() && kvx.value().as<float>() >= jsonCheckObject.as<float>()) {
+  } else if (String(kvx.key().c_str()) == "$lte" && kvx.value().is<double>()) {
+    if (jsonCheckObject.is<double>() && kvx.value().as<double>() >= jsonCheckObject.as<double>()) {
       innerMismatch = false;
     } else {
       innerMismatch = true;
@@ -104,8 +106,8 @@ bool DBFilterProcessor::filterParse(JsonObject rootFilter, JsonVariant jsonLineD
     bool mismatch = false;
     if (isOperator) {
       mismatch = innerObjectParse(kv, jsonCheckObject);
-    } else if (kv.value().is<float>()) {
-      mismatch = filterLine<float>(jsonCheckObject, kv);
+    } else if (kv.value().is<double>()) {
+      mismatch = filterLine<double>(jsonCheckObject, kv);
     } else if (kv.value().is<String>()) {
       mismatch = filterLine<String>(jsonCheckObject, kv);
     } else if (kv.value().is<bool>()) {

@@ -261,7 +261,8 @@ bool DBFormatUtils::writeArchiveEntry(Print& out, const DBArchiveEntry* entry) {
   }
   bytes[0] = (uint8_t)nameLength;
   memcpy(bytes + 1, entry->name.c_str(), nameLength);
-  bytes[1 + QUARKDB_ARCHIVE_NAME_LEN] = entry->compact ? QUARKDB_ARCHIVE_FLAG_COMPACT : 0;
+  bytes[1 + QUARKDB_ARCHIVE_NAME_LEN] = (entry->compact ? QUARKDB_ARCHIVE_FLAG_COMPACT : 0)
+                                      | (entry->timestamp ? QUARKDB_ARCHIVE_FLAG_TIMESTAMP : 0);
   writeU32(bytes + 14, entry->start);
   writeU32(bytes + 18, entry->end);
   writeU32(bytes + 22, entry->recordCount);
@@ -282,6 +283,7 @@ bool DBFormatUtils::readArchiveEntry(Stream& in, DBArchiveEntry* entry, uint32_t
   name[nameLength] = 0;
   entry->name = String(name);
   entry->compact = (bytes[1 + QUARKDB_ARCHIVE_NAME_LEN] & QUARKDB_ARCHIVE_FLAG_COMPACT) != 0;
+  entry->timestamp = (bytes[1 + QUARKDB_ARCHIVE_NAME_LEN] & QUARKDB_ARCHIVE_FLAG_TIMESTAMP) != 0;
   entry->start = readU32(bytes + 14);
   entry->end = readU32(bytes + 18);
   entry->recordCount = readU32(bytes + 22);

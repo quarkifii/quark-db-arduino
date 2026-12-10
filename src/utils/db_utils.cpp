@@ -24,10 +24,16 @@
 #include "format_utils.h"
 #include <ArduinoJson.h>
 #include <FS.h>
+#include <errno.h>
 #if defined (ESP32)
 #include <SPIFFS.h>
 #endif
 
+
+// Epoch millisecond timestamps need 64-bit JSON integers. ArduinoJson enables
+// them by default on ESP8266/ESP32 (ARDUINOJSON_USE_LONG_LONG); without them
+// "_ts" values would be parsed as floats and every record rejected.
+static_assert(sizeof(JsonInteger) >= 8, "QuarkDB timestamp lists need ARDUINOJSON_USE_LONG_LONG=1");
 
 DBUtils::DBUtils() {
 
@@ -250,6 +256,88 @@ int DBUtils::clampMaxListCount(int maxListCount) {
   return maxListCount;
 }
 
+// Marker file whose presence makes a list timestamp enabled. It is created
+// by createTimedList(name) and removed with the list. It also caches the
+// state of the list, {"count":N,"last":T,"size":S}, so that adding a record
+// newer than everything stored needs no read of the list file:
+//  - count: number of records, last: "_ts" of the newest record (-1 if none)
+//  - size: the size in bytes of the list file the state describes. The
+//    state is only trusted while the file still has that size, so a torn
+//    append or a list file replaced by other means (a hand edit, an uploaded
+//    image) is noticed and the state rebuilt from the list file.
+// The state may only ever overstate the list (count and last too high,
+// never too low), so a stale one after a power loss is still safe to append
+// behind (see DBTimestampListWriter). An empty or corrupt state is rebuilt
+// from the list file as well.
+String DBUtils::getTimestampMarkerFileName(String listName) {
+  return "/__quarkdb__/" + listName + ".ts";
+}
+
+// True when the list is timestamp enabled (its marker file exists)
+bool DBUtils::isTimestampList(String listName) {
+  listName.trim();
+  return SPIFFS.exists(getTimestampMarkerFileName(listName));
+}
+
+// Cached state of a timestamp list; false when the marker holds none (empty,
+// torn or from an older version), in which case the list must be scanned
+bool DBUtils::readTimestampState(String listName, int* count, long long* lastTimestamp, size_t* fileSize) {
+  File file = SPIFFS.open(getTimestampMarkerFileName(listName), "r");
+  if (!file) {
+    return false;
+  }
+  String text = file.readStringUntil('\n');
+  file.close();
+  text.trim();
+  JsonDocument state;
+  if (text == "" || deserializeJson(state, text)) {
+    return false;
+  }
+  if (!state["count"].is<int>() || !state["last"].is<long long>() || !state["size"].is<unsigned long>()) {
+    return false;
+  }
+  int storedCount = state["count"].as<int>();
+  long long storedLast = state["last"].as<long long>();
+  if (storedCount < 0 || storedLast < QUARKDB_TS_OPEN_START || storedLast > __QUARKDB_TS_MAX_VALUE__) {
+    return false;
+  }
+  *count = storedCount;
+  *lastTimestamp = storedLast;
+  *fileSize = state["size"].as<unsigned long>();
+  return true;
+}
+
+// Stores the state of a timestamp list in its marker; false when it could
+// not be written completely (the marker then holds no usable state)
+bool DBUtils::writeTimestampState(String listName, int count, long long lastTimestamp, size_t fileSize) {
+  File file = SPIFFS.open(getTimestampMarkerFileName(listName), "w");
+  if (!file) {
+    Serial.println("Error opening file for writing");
+    return false;
+  }
+  JsonDocument state;
+  state["count"] = count;
+  state["last"] = lastTimestamp;
+  state["size"] = (unsigned long)fileSize;
+  String text;
+  serializeJson(state, text);
+  bool writeOk = file.println(text) == text.length() + 2;
+  file.close();
+  return writeOk;
+}
+
+// Empties the marker so the state is rebuilt from the list file on the next
+// write; the list stays timestamp enabled
+bool DBUtils::clearTimestampState(String listName) {
+  File file = SPIFFS.open(getTimestampMarkerFileName(listName), "w");
+  if (!file) {
+    Serial.println("Error opening file for writing");
+    return false;
+  }
+  file.close();
+  return true;
+}
+
 // Replaces the list file with the ".new" file. SPIFFS rename fails when the
 // target exists, so the list file is removed first.
 bool DBUtils::installNewFile(String listName) {
@@ -322,6 +410,96 @@ unsigned long DBUtils::crc32(unsigned long crc, const char* data, size_t length)
     }
   }
   return (~c) & 0xFFFFFFFFUL;
+}
+
+// Validates a "_ts" value: an integer from 0 to __QUARKDB_TS_MAX_VALUE__
+// (epoch milliseconds). Missing, null, float, string, bool and negative
+// values are rejected.
+bool DBUtils::getTimestamp(JsonVariantConst value, long long* timestamp) {
+  if (!value.is<long long>()) {
+    return false;
+  }
+  long long ts = value.as<long long>();
+  if (ts < 0 || ts > __QUARKDB_TS_MAX_VALUE__) {
+    return false;
+  }
+  *timestamp = ts;
+  return true;
+}
+
+// Timestamp of a stored record line. A valid record of a timestamp list
+// holds a valid "_ts" and at least one other field. Records written by
+// QuarkDB start with {"_ts":<digits>, so the timestamp is read straight from
+// the text without parsing the whole document: digits followed by "," mean
+// more fields follow. Anything else (hand written files, a value that is not
+// a plain non-negative integer) falls back to a full parse.
+// Returns false for lines that are not valid records of a timestamp list.
+bool DBUtils::getLineTimestamp(const String& jsonLine, long long* timestamp) {
+  static const char prefix[] = "{\"" __QUARKDB_TS_KEY__ "\":";
+  static const size_t prefixLen = sizeof(prefix) - 1;
+  const char* text = jsonLine.c_str();
+  if (strncmp(text, prefix, prefixLen) == 0) {
+    const char* p = text + prefixLen;
+    long long ts = 0;
+    int digits = 0;
+    // 16 digits cannot overflow and cover every value up to the maximum
+    while (isdigit((unsigned char)*p) && digits < 16) {
+      ts = ts * 10 + (*p - '0');
+      p++;
+      digits++;
+    }
+    if (digits > 0 && *p == ',') {
+      if (ts > __QUARKDB_TS_MAX_VALUE__) {
+        return false;
+      }
+      *timestamp = ts;
+      return true;
+    }
+    if (digits > 0 && *p == '}' && *(p + 1) == '\0') {
+      return false;  // nothing but a "_ts"
+    }
+  }
+  JsonDocument lineDocument;
+  if (deserializeJson(lineDocument, jsonLine) || !lineDocument.is<JsonObject>() || lineDocument.size() < 2) {
+    return false;
+  }
+  return getTimestamp(lineDocument[__QUARKDB_TS_KEY__], timestamp);
+}
+
+// Serializes a record for a timestamp list with "_ts" as its first key so
+// getLineTimestamp() can read the timestamp back cheaply
+void DBUtils::serializeTimestampRecord(JsonObject document, long long timestamp, String& out) {
+  JsonDocument ordered;
+  ordered[__QUARKDB_TS_KEY__] = timestamp;
+  for (JsonPair kv : document) {
+    if (strcmp(kv.key().c_str(), __QUARKDB_TS_KEY__) == 0) {
+      continue;
+    }
+    ordered[kv.key().c_str()] = kv.value();
+  }
+  serializeJson(ordered, out);
+}
+
+// Parses a timestamp typed on the command line: an optional "-" followed by
+// digits only, within the range of a long long
+bool DBUtils::parseTimestampText(const char* text, long long* timestamp) {
+  if (text == NULL || *text == '\0') {
+    return false;
+  }
+  const char* p = text;
+  if (*p == '-') {
+    p++;
+  }
+  if (!isTokenDigit(p)) {
+    return false;
+  }
+  errno = 0;
+  long long value = strtoll(text, NULL, 10);
+  if (errno == ERANGE) {
+    return false;
+  }
+  *timestamp = value;
+  return true;
 }
 
 bool DBUtils::validateListName(const char* instr) {

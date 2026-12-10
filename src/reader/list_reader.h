@@ -20,7 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-
 // Record readers: DBListReader streams the records of a list file (either
 // format) one at a time through a fixed buffer; DBChunkReader reads them
 // from a block of memory loaded by an import. The formats themselves are
