@@ -46,6 +46,84 @@ bool DBUtils::isTokenDigit(const char* instr) {
   return true;
 }
 
+// Looks up one path segment in the current value: an object member by key,
+// or an array element when the segment is an index ("5") and the current
+// value is an array. Returns a null variant when the segment does not apply.
+static JsonVariant stepJsonPath(JsonVariant current, const String& segment, bool indexOnly, DBUtils* utils) {
+  if (!indexOnly && current.is<JsonObject>()) {
+    return current[segment.c_str()];
+  }
+  if (current.is<JsonArray>() && utils->isTokenDigit(segment.c_str()) && segment.length() <= __QUARKDB_MAX_INDEX_DIGITS__) {
+    int index = atoi(segment.c_str());
+    return current[index];
+  }
+  return JsonVariant();
+}
+
+// Navigates a simple json path and returns the value found, or a null
+// variant when the path is malformed or does not exist in the document.
+// Supported forms (and any mix of them):
+//   "a.b.c"            object members
+//   "a[0].b[5].c.f"    array elements by index in brackets
+//   "a.0.b"            array elements by index as a dot segment
+// Brackets only index arrays; a dot segment indexes an array when the
+// current value is an array and the segment is a number. An empty path
+// returns the root itself.
+JsonVariant DBUtils::navigateJsonPath(JsonVariant root, const char* path) {
+  if (path == NULL) {
+    return JsonVariant();
+  }
+  JsonVariant current = root;
+  size_t length = strlen(path);
+  size_t i = 0;
+  while (i < length) {
+    char c = path[i];
+    if (c == '.') {
+      // A dot separates two segments, so it needs a key after it and
+      // something before it: ".a", "a.", "a..b" and "a.[0]" are malformed
+      if (i == 0 || i + 1 >= length || path[i + 1] == '.' || path[i + 1] == '[' || path[i + 1] == ']') {
+        return JsonVariant();
+      }
+      i++;
+      continue;
+    }
+    if (c == '[') {
+      size_t close = i + 1;
+      while (close < length && path[close] != ']') {
+        close++;
+      }
+      if (close >= length) {
+        return JsonVariant();
+      }
+      String index = String(path).substring(i + 1, close);
+      current = stepJsonPath(current, index, true, this);
+      if (current.isNull()) {
+        return JsonVariant();
+      }
+      i = close + 1;
+      // After "]" only another index, a dot or the end of the path may follow
+      if (i < length && path[i] != '.' && path[i] != '[') {
+        return JsonVariant();
+      }
+      continue;
+    }
+    if (c == ']') {
+      return JsonVariant();
+    }
+    size_t end = i;
+    while (end < length && path[end] != '.' && path[end] != '[' && path[end] != ']') {
+      end++;
+    }
+    String key = String(path).substring(i, end);
+    current = stepJsonPath(current, key, false, this);
+    if (current.isNull()) {
+      return JsonVariant();
+    }
+    i = end;
+  }
+  return current;
+}
+
 
 // File holding the records of a list (JSON lines or compact, see
 // utils/format_utils.h; the extension is the same for both)

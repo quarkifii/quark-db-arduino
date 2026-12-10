@@ -31,7 +31,6 @@ class DBFilterProcessor {
   private:
     DBUtils* dbUtils; 
     bool innerObjectParse(JsonPair kvx,JsonVariant jsonCheckObject);
-    JsonVariant navigateJson(JsonVariant root, const char* path);
   public:
     DBFilterProcessor();
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);

@@ -23,10 +23,12 @@
 //Reader implementation
 #include "read_processor.h"
 #include "../utils/db_utils.h"
+#include "../utils/memory_utils.h"
 #include "../filter/filter_processor.h"
 #include "../utils/format_utils.h"
 #include "list_reader.h"
 #include "../writer/list_writer.h"
+#include "../aggregate/aggregate_processor.h"
 #include <ArduinoJson.h>
 #include <SPI.h>
 #include <FS.h>
@@ -41,6 +43,7 @@ DBReadProcessor::DBReadProcessor(byte fileMode) {
   this->maxListCount = __QUARKDB_MAX_LIST_COUNT__;
   dbUtils = new DBUtils();
   dbFilter = new DBFilterProcessor();
+  dbAggregate = new DBAggregateProcessor();
 }
 
 //Get record count
@@ -93,7 +96,149 @@ int DBReadProcessor::queryJson(String listName, JsonDocument* filterDoc, JsonDoc
       results.add(record.as<JsonVariantConst>());
     }
   }
+  bool oom = reader.outOfMemory();
   reader.close();
+  if (oom) {
+    return -1;
+  }
+  return rowCount;
+}
+
+// Checks the aggregate type, element and selector shared by both aggregate
+// calls. Leaves the parsed selector in filterDoc.
+bool DBReadProcessor::parseAggregateRequest(String selector, String* aggregateElement, int aggregateType, JsonDocument* filterDoc) {
+  if (!DBAggregateProcessor::isValidType(aggregateType)) {
+    Serial.println("ERROR: Invalid aggregate type->" + String(aggregateType) + " (1=MAX 2=MIN 3=SUM 4=AVG 5=COUNT)");
+    return false;
+  }
+  aggregateElement->trim();
+  if (aggregateElement->length() == 0) {
+    Serial.println("ERROR: Empty aggregate element");
+    return false;
+  }
+  if (!DBMemoryUtils::validateJsonPath(*aggregateElement)) {
+    Serial.println("ERROR: Aggregate element longer than " + String(__QUARKDB_MAX_JSON_PATH_LEN__) + " characters");
+    return false;
+  }
+  DeserializationError error = deserializeJson(*filterDoc, selector);
+  if (error) {
+    Serial.println("ERROR: Invalid filter->" + selector);
+    return false;
+  }
+  return true;
+}
+
+// Aggregates `element` over the records matching the selector. Writes the
+// value, rounded to two decimals, to *result and returns how many records
+// contributed, -1 on error. With no contributing record *result is 0; use
+// hasValue() to tell whether that is a real SUM/COUNT or an undefined
+// MAX/MIN/AVG.
+int DBReadProcessor::getAggregate(String listName, String selector, String element, int aggregateType, double* result) {
+  if (result != NULL) {
+    *result = 0;
+  }
+  JsonDocument filterDoc;
+  if (!parseAggregateRequest(selector, &element, aggregateType, &filterDoc)) {
+    return -1;
+  }
+  DBAggregateGroups groups;
+  int count = queryAggregate(listName, &filterDoc, element, "", aggregateType, &groups);
+  if (count < 0) {
+    return -1;
+  }
+  if (result != NULL) {
+    *result = DBAggregateProcessor::roundValue(dbAggregate->value(groups.first(), aggregateType));
+  }
+  return count;
+}
+
+// Aggregates `aggregateElement` for each distinct value of `groupByElement`
+// over the records matching the selector. The result document becomes an
+// object with one member per group, {"BLR":43,"DEL":36.5}, in first-seen
+// order; values are rounded to two decimals and stored as integers when
+// they have no fraction. Returns the number of groups, -1 on error.
+int DBReadProcessor::getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDoc) {
+  if (resultDoc == NULL) {
+    Serial.println("ERROR: No result document");
+    return -1;
+  }
+  JsonObject resultObject = resultDoc->to<JsonObject>();
+  JsonDocument filterDoc;
+  if (!parseAggregateRequest(selector, &aggregateElement, aggregateType, &filterDoc)) {
+    return -1;
+  }
+  groupByElement.trim();
+  if (groupByElement.length() == 0) {
+    Serial.println("ERROR: Empty group by element");
+    return -1;
+  }
+  if (!DBMemoryUtils::validateJsonPath(groupByElement)) {
+    Serial.println("ERROR: Group by element longer than " + String(__QUARKDB_MAX_JSON_PATH_LEN__) + " characters");
+    return -1;
+  }
+  DBAggregateGroups groups;
+  int count = queryAggregate(listName, &filterDoc, aggregateElement, groupByElement, aggregateType, &groups);
+  if (count < 0) {
+    return -1;
+  }
+  for (DBAggregateGroup* group = groups.first(); group != NULL; group = group->next) {
+    double value = DBAggregateProcessor::roundValue(dbAggregate->value(group, aggregateType));
+    if (DBAggregateProcessor::isIntegral(value)) {
+      resultObject[group->key] = (long long)value;
+    } else {
+      resultObject[group->key] = value;
+    }
+  }
+  if (resultDoc->overflowed()) {
+    Serial.println("Not enough memory for the aggregate result");
+    return -1;
+  }
+  return groups.size();
+}
+
+// Streams the list once (JSON or compact format), feeding every record that
+// matches the filter to the aggregate groups. Returns the number of records
+// that contributed, or -1 on error / low memory.
+int DBReadProcessor::queryAggregate(String listName, JsonDocument* filterDoc, String aggregateElement, String groupByElement, int aggregateType, DBAggregateGroups* groups) {
+  listName.trim();
+  if (!dbUtils->validateListName(listName.c_str())) {
+    return -1;
+  }
+  dbUtils->recoverList(listName);
+  String fileName = dbUtils->getListFileName(listName);
+  if (!SPIFFS.exists(fileName)) {
+    return -1;
+  }
+  DBListReader reader;
+  if (!reader.open(fileName, maxRecordSize)) {
+    Serial.println("Error opening file for reading");
+    return -1;
+  }
+  JsonObject root = filterDoc->as<JsonObject>();
+  int rowCount = 0;
+  JsonDocument record;
+  int status;
+  while ((status = reader.next(&record, NULL)) != QUARKDB_RECORD_END) {
+    if (status == QUARKDB_RECORD_SKIP) {
+      continue;
+    }
+    bool mismatch = dbFilter->filterParse(root, record, false);
+    if (mismatch) {
+      continue;
+    }
+    if (dbAggregate->accumulate(record.as<JsonVariant>(), aggregateElement, groupByElement, aggregateType, groups)) {
+      rowCount++;
+    } else if (groups->outOfMemory()) {
+      reader.close();
+      Serial.println("ERROR: Not enough free memory for more aggregate groups (" + String(groups->size()) + " so far)");
+      return -1;
+    }
+  }
+  bool oom = reader.outOfMemory();
+  reader.close();
+  if (oom) {
+    return -1;
+  }
   return rowCount;
 }
 
@@ -122,7 +267,11 @@ int DBReadProcessor::queryJsonCount(String listName) {
       rowCount++;
     }
   }
+  bool oom = reader.outOfMemory();
   reader.close();
+  if (oom) {
+    return -1;
+  }
   return rowCount;
 }
 
@@ -153,7 +302,11 @@ int DBReadProcessor::exportListRecords(String listName, DBListWriter* writer) {
     count++;
   }
   // Never export an incomplete copy: a record too large for the max record
-  // size cannot be read, so the export is refused instead
+  // size or heap cannot be read, so the export is refused instead
+  if (reader.outOfMemory()) {
+    reader.close();
+    return -1;
+  }
   if (reader.skippedOversized()) {
     Serial.println("ERROR:List has a record larger than max record size, raise it with setMaxRecordSize ->" + listName);
     reader.close();
@@ -228,6 +381,9 @@ int DBReadProcessor::measureListSection(DBArchiveEntry* entry) {
     sectionSize += (uint32_t)frameSize;
     entry->recordCount++;
   }
+  if (reader.outOfMemory()) {
+    return -1;
+  }
   if (reader.skippedOversized()) {
     Serial.println("ERROR:List has a record larger than max record size, raise it with setMaxRecordSize ->" + entry->name);
     return -1;
@@ -281,6 +437,9 @@ bool DBReadProcessor::writeListSection(DBHashPrint* out, String listName, uint32
       return false;
     }
     written++;
+  }
+  if (reader.outOfMemory()) {
+    return false;
   }
   // The list must not have changed between the two passes
   if (written != expectedRecords) {

@@ -106,7 +106,7 @@ TEST_F(MemoryPlanningTest, ReadsWritesAndExportsStreamLargeListsWithoutHeapCheck
   seedBigList("json", false, 50);
   size_t fileSize = SPIFFS.readRaw(listPath("big")).size();
   ASSERT_GT(fileSize, 100000u);
-  ESP.setFreeHeap(1000);  // far below anything the imports would accept
+  ESP.setFreeHeap(6000);  // room for one record + headroom, far below anything imports accept
   Serial.reset();
   EXPECT_EQ(db.getRecordCount("big"), 300);
   JsonDocument result;

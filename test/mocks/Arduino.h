@@ -238,16 +238,20 @@ class HardwareSerial : public Stream {
 
 extern HardwareSerial Serial;
 
-// Heap statistics double for the ESP core's `ESP` object. Both cores report
-// the total free heap; the largest block that can be allocated is
-// getMaxFreeBlockSize() on ESP8266 and getMaxAllocHeap() on ESP32.
-// Tests set the values to simulate a board with more or less free memory.
+// Hardware random source and heap statistics double for the ESP core's `ESP`
+// object. Both cores report total free heap; the largest block that can be
+// allocated is getMaxFreeBlockSize() on ESP8266 and getMaxAllocHeap() on
+// ESP32. Tests set the values to simulate a board with more or less free
+// memory.
 class EspClass {
  public:
   static constexpr uint32_t kDefaultFreeHeap = 40000;  // a typical ESP8266 with WiFi up
   uint32_t getFreeHeap() const { return freeHeap_; }
-  uint32_t getMaxFreeBlockSize() const { return largestBlock_; }
-  uint32_t getMaxAllocHeap() const { return largestBlock_; }
+  uint32_t getMaxFreeBlockSize() const { return largestBlock_; }   // ESP8266 name
+  uint32_t getMaxAllocHeap() const { return largestBlock_; }       // ESP32 name
+#if defined(ESP8266)
+  uint32_t random() const;
+#endif
 
   // ---- test helpers ----
   // Free heap in bytes; the largest allocatable block defaults to the same value.
@@ -255,6 +259,7 @@ class EspClass {
     freeHeap_ = freeHeap;
     largestBlock_ = largestBlock ? largestBlock : freeHeap;
   }
+  void setMaxFreeBlock(uint32_t bytes) { largestBlock_ = bytes; }   // fragmented heap
   void reset() { setFreeHeap(kDefaultFreeHeap); }
 
  private:
@@ -264,25 +269,14 @@ class EspClass {
 
 extern EspClass ESP;
 
+#if defined(ESP32)
+uint32_t esp_random();
+#endif
+
 inline void delay(unsigned long) {}
 unsigned long millis();
 // Test hook: move the mock clock forward
 void advanceMillis(unsigned long ms);
 inline void yield() {}
-
-// Hardware random source and heap API used by QuarkDB: ESP.random() /
-// ESP.getFreeHeap() on ESP8266 and esp_random() / ESP.getFreeHeap() on ESP32.
-class EspClass {
- public:
-#if defined(ESP8266)
-  uint32_t random() const;
-#endif
-  uint32_t getFreeHeap() const;
-  void setFreeHeap(uint32_t bytes);
-};
-extern EspClass ESP;
-#if defined(ESP32)
-uint32_t esp_random();
-#endif
 
 #endif

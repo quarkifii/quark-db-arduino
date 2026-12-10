@@ -20,7 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-
 // Memory utilities implementation (see memory_utils.h)
 #include "memory_utils.h"
 
@@ -67,4 +66,44 @@ bool DBMemoryUtils::hasHeapFor(size_t blockSize, int maxRecordSize, String fileN
   Serial.println("ERROR:Not enough memory to load ->" + fileName + " (needs " + String((unsigned long)needed)
                  + " bytes, free " + String((unsigned long)freeHeap) + ")");
   return false;
+}
+
+// Whether `bytes` can be allocated while leaving __QUARKDB_MIN_FREE_HEAP__
+// untouched for the core. Checked before every repeated allocation (a
+// record document, an aggregate group) so a list that is too big for the
+// remaining heap ends in an error instead of an out of memory reboot loop.
+// The largest free block is checked too, since a fragmented heap can have
+// the total but not the room.
+bool DBMemoryUtils::hasHeapRoom(size_t bytes) {
+  size_t needed = bytes + __QUARKDB_MIN_FREE_HEAP__;
+#if defined (ESP8266) || defined(ESP32)
+  return getFreeHeap() >= needed && getLargestFreeBlock() >= bytes;
+#else
+  (void)needed;
+  return true;
+#endif
+}
+
+// Whether the heap can take the parsed form of one record, checked before
+// every JsonDocument a list scan creates. ArduinoJson needs roughly twice
+// the text/frame size for the document. A record that does not fit is an
+// error: skipping it would silently change the result, and parsing it anyway
+// could exhaust the heap and reboot the board.
+bool DBMemoryUtils::hasRoomForRecord(size_t recordBytes) {
+  if (hasHeapRoom(recordBytes * 2)) {
+    return true;
+  }
+  Serial.println("ERROR: Not enough free memory to read a record of " + String((unsigned long)recordBytes) + " bytes");
+  return false;
+}
+
+bool DBMemoryUtils::hasRoomForRecord(const String& jsonString) {
+  return hasRoomForRecord(jsonString.length());
+}
+
+// A json path used as an aggregate or group by element: not empty and not
+// longer than __QUARKDB_MAX_JSON_PATH_LEN__, so a stray command cannot make
+// the navigator churn through an unbounded string on every record
+bool DBMemoryUtils::validateJsonPath(const String& path) {
+  return path.length() > 0 && path.length() <= __QUARKDB_MAX_JSON_PATH_LEN__;
 }

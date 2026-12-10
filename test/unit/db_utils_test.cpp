@@ -20,10 +20,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Tests for DBUtils validation helpers.
+// Tests for DBUtils validation helpers and json path navigation.
 #include <gtest/gtest.h>
 
+#include <ArduinoJson.h>
 #include <utils/db_utils.h>
+
+#include <string>
 
 TEST(DBUtils, ValidateListNameAcceptsAllowedCharacters) {
   DBUtils u;
@@ -88,4 +91,125 @@ TEST(DBUtils, IsDBPath) {
   EXPECT_FALSE(u.isDBPath("/people.jsonl"));
   EXPECT_FALSE(u.isDBPath("/__quarkdb__"));
   EXPECT_FALSE(u.isDBPath("/other/__quarkdb__/x"));
+}
+
+// ------------------------------------------------------- json paths ------
+
+namespace {
+
+// Navigates `path` in `json` and returns the value serialised, "null" when
+// the path is malformed or not found.
+std::string at(const char* json, const char* path) {
+  JsonDocument doc;
+  EXPECT_FALSE(deserializeJson(doc, json)) << json;
+  DBUtils u;
+  JsonVariant found = u.navigateJsonPath(doc.as<JsonVariant>(), path);
+  String out;
+  serializeJson(found, out);
+  return out.c_str();
+}
+
+const char* kDoc = R"({"a":{"b":{"c":5}},"arr":[10,{"k":"v"},[1,2]],"s":"str","n":7,"0":"zero","x y":1})";
+
+}  // namespace
+
+TEST(DBUtils, NavigateJsonPathObjectMembers) {
+  EXPECT_EQ(at(kDoc, "n"), "7");
+  EXPECT_EQ(at(kDoc, "s"), "\"str\"");
+  EXPECT_EQ(at(kDoc, "a.b.c"), "5");
+  EXPECT_EQ(at(kDoc, "a.b"), "{\"c\":5}");
+  EXPECT_EQ(at(kDoc, "a"), "{\"b\":{\"c\":5}}");
+  EXPECT_EQ(at(kDoc, "x y"), "1");   // keys may contain spaces
+}
+
+TEST(DBUtils, NavigateJsonPathArrayIndexWithBrackets) {
+  EXPECT_EQ(at(kDoc, "arr[0]"), "10");
+  EXPECT_EQ(at(kDoc, "arr[1].k"), "\"v\"");
+  EXPECT_EQ(at(kDoc, "arr[2][1]"), "2");
+  EXPECT_EQ(at(kDoc, "arr[1]"), "{\"k\":\"v\"}");
+  EXPECT_EQ(at(R"({"a":[{"b":[0,0,0,0,0,{"c":{"f":9}}]}]})", "a[0].b[5].c.f"), "9");
+  EXPECT_EQ(at(R"({"a":[{"b":[0,0,0,0,0,{"c":{"f":9}}]}]})", "a[00].b[05].c.f"), "9");   // leading zeros are fine
+}
+
+TEST(DBUtils, NavigateJsonPathArrayIndexWithDotSegment) {
+  EXPECT_EQ(at(kDoc, "arr.0"), "10");
+  EXPECT_EQ(at(kDoc, "arr.1.k"), "\"v\"");
+  EXPECT_EQ(at(kDoc, "arr.2.1"), "2");
+  EXPECT_EQ(at(kDoc, "arr.2[1]"), "2");
+  EXPECT_EQ(at(kDoc, "arr[2].1"), "2");
+}
+
+TEST(DBUtils, NavigateJsonPathDotSegmentOnObjectIsAKey) {
+  EXPECT_EQ(at(kDoc, "0"), "\"zero\"");          // "0" is a member name here, not an index
+  EXPECT_EQ(at(kDoc, "[0]"), "null");            // brackets never look up members
+  EXPECT_EQ(at(kDoc, "a[0]"), "null");
+  EXPECT_EQ(at("[5,6]", "[1]"), "6");            // an array root can be indexed
+  EXPECT_EQ(at("[5,6]", "1"), "6");
+  EXPECT_EQ(at("[5,6]", "[1][0]"), "null");
+}
+
+TEST(DBUtils, NavigateJsonPathEmptyPathReturnsRoot) {
+  EXPECT_EQ(at(R"({"n":7})", ""), "{\"n\":7}");
+}
+
+TEST(DBUtils, NavigateJsonPathMissingOrOutOfRange) {
+  EXPECT_EQ(at(kDoc, "zzz"), "null");
+  EXPECT_EQ(at(kDoc, "a.zzz"), "null");
+  EXPECT_EQ(at(kDoc, "a.b.c.d"), "null");     // through a number
+  EXPECT_EQ(at(kDoc, "s.x"), "null");         // through a string
+  EXPECT_EQ(at(kDoc, "s[0]"), "null");
+  EXPECT_EQ(at(kDoc, "arr[3]"), "null");
+  EXPECT_EQ(at(kDoc, "arr.3"), "null");
+  EXPECT_EQ(at(kDoc, "arr[2][2]"), "null");
+  EXPECT_EQ(at(kDoc, "arr.x"), "null");       // non numeric segment on an array
+  EXPECT_EQ(at(kDoc, "arr[0].k"), "null");    // member of a number
+  EXPECT_EQ(at(R"({"a":null})", "a"), "null");
+  EXPECT_EQ(at(R"({"a":null})", "a.b"), "null");
+}
+
+TEST(DBUtils, NavigateJsonPathMalformed) {
+  EXPECT_EQ(at(kDoc, "."), "null");
+  EXPECT_EQ(at(kDoc, ".n"), "null");
+  EXPECT_EQ(at(kDoc, "n."), "null");
+  EXPECT_EQ(at(kDoc, "a..b"), "null");
+  EXPECT_EQ(at(kDoc, "a.b."), "null");
+  EXPECT_EQ(at(kDoc, "arr.[0]"), "null");
+  EXPECT_EQ(at(kDoc, "arr[0"), "null");
+  EXPECT_EQ(at(kDoc, "arr0]"), "null");
+  EXPECT_EQ(at(kDoc, "arr[]"), "null");
+  EXPECT_EQ(at(kDoc, "arr[-1]"), "null");
+  EXPECT_EQ(at(kDoc, "arr[1.0]"), "null");
+  EXPECT_EQ(at(kDoc, "arr[ 0 ]"), "null");
+  EXPECT_EQ(at(kDoc, "arr[x]"), "null");
+  EXPECT_EQ(at(kDoc, "arr[0]k"), "null");     // something other than . or [ after ]
+  EXPECT_EQ(at(kDoc, "arr[0]]"), "null");
+  EXPECT_EQ(at(kDoc, "[[0]]"), "null");
+  EXPECT_EQ(at(kDoc, "]"), "null");
+  EXPECT_EQ(at(kDoc, "["), "null");
+}
+
+TEST(DBUtils, NavigateJsonPathIndexDigitLimit) {
+  EXPECT_EQ(at("[1]", "[000000000]"), "1");        // 9 digits
+  EXPECT_EQ(at("[1]", "[0000000000]"), "null");    // 10 digits
+  EXPECT_EQ(at("[1]", "[99999999999999999999]"), "null");
+  EXPECT_EQ(at("[1]", "99999999999999999999"), "null");
+}
+
+TEST(DBUtils, NavigateJsonPathNullPath) {
+  JsonDocument doc;
+  ASSERT_FALSE(deserializeJson(doc, R"({"n":7})"));
+  DBUtils u;
+  EXPECT_TRUE(u.navigateJsonPath(doc.as<JsonVariant>(), nullptr).isNull());
+}
+
+TEST(DBUtils, NavigateJsonPathDoesNotModifyTheDocument) {
+  JsonDocument doc;
+  ASSERT_FALSE(deserializeJson(doc, R"({"a":{"b":1},"arr":[1]})"));
+  DBUtils u;
+  u.navigateJsonPath(doc.as<JsonVariant>(), "a.zzz.yyy");
+  u.navigateJsonPath(doc.as<JsonVariant>(), "arr[7]");
+  u.navigateJsonPath(doc.as<JsonVariant>(), "new[0].x");
+  String out;
+  serializeJson(doc, out);
+  EXPECT_EQ(std::string(out.c_str()), "{\"a\":{\"b\":1},\"arr\":[1]}");
 }

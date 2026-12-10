@@ -259,6 +259,9 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
       writeOk = writer.writeJsonLine(jsonString);
     }
   }
+  if (reader.outOfMemory()) {
+    writeOk = false;
+  }
   // A record too large for the max record size cannot be carried over, so
   // the rewrite is refused rather than dropping it
   if (reader.skippedOversized()) {

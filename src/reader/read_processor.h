@@ -29,6 +29,7 @@
 #include "../filter/filter_processor.h"
 #include "list_reader.h"
 #include "../writer/list_writer.h"
+#include "../aggregate/aggregate_processor.h"
 
 class DBReadProcessor {
   private:
@@ -39,6 +40,7 @@ class DBReadProcessor {
     int maxListCount;
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
+    DBAggregateProcessor* dbAggregate;
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
     int queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows);
     bool innerObjectParse(JsonPair kvx,JsonVariant jsonCheckObject);
@@ -50,12 +52,16 @@ class DBReadProcessor {
     bool writeListSection(DBHashPrint* out, String listName, uint32_t expectedRecords);
     bool writeArchiveSections(DBHashPrint* out, std::vector<String>* names, std::vector<uint32_t>* recordCounts);
     bool writeArchiveTrailer(File* out, DBHashPrint* hashed, uint32_t totalRecords);
+    int queryAggregate(String listName, JsonDocument* filterDoc, String aggregateElement, String groupByElement, int aggregateType, DBAggregateGroups* groups);
+    bool parseAggregateRequest(String selector, String* aggregateElement, int aggregateType, JsonDocument* filterDoc);
   public:
     DBReadProcessor(byte fileMode);
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDoc , int limitRows);
     int exportList(String listName, String filePath, bool isCompact);
     int exportAll(String filePath);
+    int getAggregate(String listName, String selector, String element, int aggregateType, double* result);
+    int getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDoc);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);
     void setMaxListCount(int maxListCount);

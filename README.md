@@ -10,7 +10,8 @@ API and usage details can be found [here](/API.md)
 
 ## Features
 
-* Create, add, find (with `$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$eleMatch` and dot paths), update and delete JSON documents in named lists
+* Create, add, find (with `$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$eleMatch` and json paths into nested objects and arrays such as `person.age`, `scores[0]`, `a[0].b[5].c.f`), update and delete JSON documents in named lists
+* Aggregate functions `MAX`, `MIN`, `SUM`, `AVG` and `COUNT` over the matching documents, optionally grouped by another element (`getAggregate`, `getAggregateByGroup`, `.aggregate(..).groupBy(..)`)
 * Same operations from a sketch (API) or from the serial monitor (`QUARKDB>` command line)
 * Lists stored as JSON lines, or *compact* lists stored as MessagePack
   (ArduinoJson `serializeMsgPack()`) for a smaller flash footprint, chosen per list
@@ -19,10 +20,22 @@ API and usage details can be found [here](/API.md)
   validated with a checksum before anything is replaced
 * Cloud backup over MQTT (`QuarkMqttTransport.h` / `QuarkTransport.h`) with a per-list oplog for offline changes and on-demand or automatic restore
 * Crash-safe rewrites and imports: a power loss never leaves a list half written
-* Memory planned up front: every operation streams records through one buffer of at most
-  the max record size; the imports check the free heap before loading a file or one list
-  section of an archive. Limits (`setMaxRecordSize`, `setMaxRecords`, `setMaxListCount`)
-  are under the sketch's control; see the prerequisites section at the top of [API.md](/API.md)
+* Heap headroom and memory planning checks: per-record and per-group heap headroom checks keep scans and aggregates from exhausting memory, while `importList` / `importAll` check free heap before loading data into memory. Limits (`setMaxRecordSize`, `setMaxRecords`, `setMaxListCount`) are under the sketch's control; see the prerequisites section at the top of [API.md](/API.md)
+
+```arduino
+JsonDocument results;
+// Documents with age greater than 22
+int count = quarkDB.getRecords("testMyList", "{\"age\" : { \"$gt\" : 22 } }", &results);
+// Largest age among them (aggregate values are rounded to two decimals)
+double oldest = quarkDB.getAggregate("testMyList", "{\"age\" : { \"$gt\" : 22 } }", "age", MAX);
+// Largest age per location, e.g. {"del":23,"blr":43}
+int groups = quarkDB.getAggregateByGroup("testMyList", "{\"age\" : { \"$gt\" : 22 } }", "age", "location", MAX, &results);
+```
+```
+QUARKDB>db.testMyList.find({"age" : {"$gt" : 22 }})
+QUARKDB>db.testMyList.find({"age" : {"$gt" : 22 }}).aggregate("MAX" , "age")
+QUARKDB>db.testMyList.find({"age" : {"$gt" : 22 }}).aggregate("MAX" , "age").groupBy("location")
+```
 
 ### Cloud backup over MQTT
 Lists can be backed up to the cloud through an MQTT topic pair. The device
@@ -62,7 +75,17 @@ See [API and CLI commands](/API.md).
 
 ## Examples
 
-See [examples](examples) folder.
+See [examples](examples) folder:
+
+* `basic-api`, `basic-filter-data`, `advanced-filter-data`: create, add, find, update and delete through the API
+* `aggregate-data`: MAX, MIN, SUM, AVG and COUNT through the API
+* `aggregate-data-groupby`: the same aggregates grouped by an element
+* `commandline`: every `QUARKDB>` command for the serial monitor, including the aggregate and group by chains
+
+## Tests
+
+Host unit tests (no board needed) live in the [test](test) folder, see
+[test/README.md](test/README.md).
 
 ## Tests
 

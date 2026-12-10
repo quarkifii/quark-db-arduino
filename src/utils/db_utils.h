@@ -40,6 +40,9 @@
 #define __QUARKDB_MAX_LIST_NAME_LEN__  12
 #define __QUARKDB_MAX_PATH_LEN__  31
 #define QUARKDB_FOLDER "/__quarkdb__/"
+// Array indexes in json paths ("a[5]", "a.5") are limited to this many digits
+#define __QUARKDB_MAX_INDEX_DIGITS__  9
+
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <vector>
@@ -72,6 +75,7 @@ class DBUtils {
     bool listNames(std::vector<String>* names);
     int listCount();
     int clampMaxListCount(int maxListCount);
+    JsonVariant navigateJsonPath(JsonVariant root, const char* path);
 };
 
 #endif

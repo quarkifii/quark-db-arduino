@@ -187,3 +187,220 @@ TEST_F(CommandLineTest, CreateRejectsListNameLongerThan12) {
   EXPECT_TRUE(has(cli("QUARKDB>db.create(\"abcdefghijklm\")"), "1 to 12 alphanumeric"));
   EXPECT_TRUE(SPIFFS.paths().empty());
 }
+
+// ------------------------------------------------------------ aggregate ------
+
+TEST_F(CommandLineTest, AggregateEachType) {
+  seedPeople();
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\")"), "46\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"MIN\" , \"age\")"), "24\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"SUM\" , \"age\")"), "179\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"AVG\" , \"age\")"), "35.80\r\n");   // always two decimals
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"COUNT\" , \"age\")"), "5\r\n");
+}
+
+TEST_F(CommandLineTest, AggregateWithSelector) {
+  seedPeople();
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"age\" : {\"$gt\" : 30 }}).aggregate(\"MAX\" , \"age\")"), "46\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"age\" : {\"$gt\" : 30 }}).aggregate(\"MIN\" , \"age\")"), "36\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"age\" : {\"$gt\" : 30 }}).aggregate(\"SUM\" , \"age\")"), "125\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"age\" : {\"$gt\" : 30 }}).aggregate(\"COUNT\" , \"age\")"), "3\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"age\" : {\"$gt\" : 30 }}).aggregate(\"AVG\" , \"age\")"), "41.67\r\n");   // 41.666.. rounded
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"address.city\" : \"BLR\"}).aggregate(\"SUM\" , \"age\")"), "76\r\n");
+}
+
+TEST_F(CommandLineTest, AggregateFloatsAndPaths) {
+  seedPeople();
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"temp\")"), "26.10\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"MIN\" , \"temp\")"), "23.40\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"SUM\" , \"temp\")"), "126\r\n");   // 126.0000019 in single precision: whole number, no decimals
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"AVG\" , \"temp\")"), "25.20\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"address.pin\")"), "560002\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"SUM\" , \"scores[0]\")"), "165\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"COUNT\" , \"scores[2]\")"), "1\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"COUNT\" , \"tags[0]\")"), "4\r\n");   // strings count
+}
+
+TEST_F(CommandLineTest, AggregateTypeNameIsCaseInsensitiveAndSpacingIsFlexible) {
+  seedPeople();
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"max\",\"age\")"), "46\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate( \"Sum\" ,  \"age\" )"), "179\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}) .aggregate (\"MIN\" , \"age\")"), "24\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find( {} ).aggregate(\"COUNT\" , \" age \")"), "5\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"COUNT\" , \"age\")   "), "5\r\n");
+}
+
+TEST_F(CommandLineTest, AggregateNoMatchingValue) {
+  seedPeople();
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"age\" : 99}).aggregate(\"MAX\" , \"age\")"),
+            "No matching record with numeric element ->age\r\n");
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"AVG\" , \"name\")"), "No matching record with numeric element ->name"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MIN\" , \"nope\")"), "No matching record with numeric element ->nope"));
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"age\" : 99}).aggregate(\"SUM\" , \"age\")"), "0\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({\"age\" : 99}).aggregate(\"COUNT\" , \"age\")"), "0\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"SUM\" , \"name\")"), "0\r\n");
+}
+
+TEST_F(CommandLineTest, AggregateOnEmptyList) {
+  cli("QUARKDB>db.create(\"empty\")");
+  EXPECT_EQ(cli("QUARKDB>db.empty.find({}).aggregate(\"COUNT\" , \"v\")"), "0\r\n");
+  EXPECT_TRUE(has(cli("QUARKDB>db.empty.find({}).aggregate(\"MAX\" , \"v\")"), "No matching record"));
+}
+
+TEST_F(CommandLineTest, AggregateNegativeValues) {
+  cli("QUARKDB>db.create(\"neg\")");
+  cli("QUARKDB>db.neg.add({\"v\" : -1.5})");
+  cli("QUARKDB>db.neg.add({\"v\" : -4})");
+  EXPECT_EQ(cli("QUARKDB>db.neg.find({}).aggregate(\"MIN\" , \"v\")"), "-4\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.neg.find({}).aggregate(\"MAX\" , \"v\")"), "-1.50\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.neg.find({}).aggregate(\"SUM\" , \"v\")"), "-5.50\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.neg.find({}).aggregate(\"AVG\" , \"v\")"), "-2.75\r\n");
+}
+
+TEST_F(CommandLineTest, AggregateRoundsToTwoDecimals) {
+  cli("QUARKDB>db.create(\"r\")");
+  cli("QUARKDB>db.r.add({\"v\" : 1})");
+  cli("QUARKDB>db.r.add({\"v\" : 2})");
+  cli("QUARKDB>db.r.add({\"v\" : 2})");
+  EXPECT_EQ(cli("QUARKDB>db.r.find({}).aggregate(\"AVG\" , \"v\")"), "1.67\r\n");
+  cli("QUARKDB>db.r.add({\"v\" : 0.125})");
+  EXPECT_EQ(cli("QUARKDB>db.r.find({\"v\" : {\"$lt\" : 1}}).aggregate(\"MAX\" , \"v\")"), "0.13\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.r.find({}).aggregate(\"SUM\" , \"v\")"), "5.13\r\n");   // 5.125
+  cli("QUARKDB>db.r.add({\"v\" : 23.1})");
+  EXPECT_EQ(cli("QUARKDB>db.r.find({\"v\" : {\"$gt\" : 3}}).aggregate(\"MAX\" , \"v\")"), "23.10\r\n");
+}
+
+TEST_F(CommandLineTest, AggregateIgnoresMaxRecordsLimit) {
+  seedPeople();
+  cli("QUARKDB>set max_records=2");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"COUNT\" , \"age\")"), "5\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.people.find({}).aggregate(\"SUM\" , \"age\")"), "179\r\n");
+}
+
+TEST_F(CommandLineTest, AggregateFilterMayContainParenthesesInStrings) {
+  cli("QUARKDB>db.create(\"p\")");
+  cli("QUARKDB>db.p.add({\"name\" : \"a(b)\" , \"v\" : 1})");
+  cli("QUARKDB>db.p.add({\"name\" : \"c)(d\" , \"v\" : 2})");
+  cli("QUARKDB>db.p.add({\"name\" : \"e\" , \"v\" : 4})");
+  EXPECT_EQ(cli("QUARKDB>db.p.find({\"name\" : \"a(b)\"}).aggregate(\"SUM\" , \"v\")"), "1\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.p.find({\"name\" : \"c)(d\"}).aggregate(\"SUM\" , \"v\")"), "2\r\n");
+  EXPECT_EQ(cli("QUARKDB>db.p.find({}).aggregate(\"SUM\" , \"v\")"), "7\r\n");
+  // plain find handles them too
+  std::string found = cli("QUARKDB>db.p.find({\"name\" : \"a(b)\"})");
+  EXPECT_TRUE(has(found, "1/1 Records Retrieved")) << found;
+}
+
+TEST_F(CommandLineTest, AggregateErrors) {
+  seedPeople();
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MEDIAN\" , \"age\")"), "ERROR:Invalid aggregate type ->MEDIAN"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"\" , \"age\")"), "ERROR:Invalid aggregate type ->"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"\")"), "ERROR:Empty aggregate element"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"  \")"), "ERROR:Empty aggregate element"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\")"), "ERROR:Use aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate()"), "ERROR:Use aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\" , \"extra\")"), "ERROR:Use aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(MAX , \"age\")"), "ERROR:Use aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" \"age\")"), "ERROR:Use aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\",)"), "ERROR:Use aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age)"), "ERROR:Use aggregate("));   // unterminated string
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\""), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate"), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).sum(\"age\")"), "ERROR:Only .aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).groupBy(\"age\")"), "ERROR:Only .aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({})x"), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}) extra()"), "ERROR:Only .aggregate("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find(x).aggregate(\"MAX\" , \"age\")"), "Add valid json object"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({bad}).aggregate(\"MAX\" , \"age\")"), "ERROR: Error reading list->people"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.ghost.find({}).aggregate(\"MAX\" , \"age\")"), "ERROR: Error reading list->ghost"));
+}
+
+TEST_F(CommandLineTest, PlainFindStillWorksAfterAggregateSupport) {
+  seedPeople();
+  std::string found = cli("QUARKDB>db.people.find({\"age\" : {\"$gt\" : 35}})");
+  EXPECT_TRUE(has(found, "\"bob\"")) << found;
+  EXPECT_TRUE(has(found, "3/3 Records Retrieved")) << found;
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({\"age\" : 30}"), "Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find(\"x\")"), "Add valid json object"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({bad})"), "ERROR: Invalid filter"));
+}
+
+// ------------------------------------------------------------- group by ------
+
+TEST_F(CommandLineTest, AggregateGroupByPrintsOneObjectInAnArray) {
+  seedPeople();
+  std::string out = cli("QUARKDB>db.people.find({\"age\" : {\"$gt\" : 22 }}).aggregate(\"MAX\" , \"age\").groupBy(\"address.city\")");
+  EXPECT_TRUE(has(out, "\"BLR\": 46")) << out;
+  EXPECT_TRUE(has(out, "\"DEL\": 43")) << out;
+  EXPECT_TRUE(has(out, "\"MUM\": 24")) << out;
+  // [{ ... }] with the groups in first-seen order
+  EXPECT_EQ(out.find('['), 0u);
+  EXPECT_LT(out.find('{'), out.find("\"BLR\""));
+  EXPECT_LT(out.find("\"BLR\""), out.find("\"DEL\""));
+  EXPECT_LT(out.find("\"DEL\""), out.find("\"MUM\""));
+  EXPECT_LT(out.find("\"MUM\""), out.find('}'));
+  EXPECT_LT(out.find('}'), out.find(']'));
+  EXPECT_EQ(out.find(']'), out.size() - 3);   // followed by println's "\r\n"
+}
+
+TEST_F(CommandLineTest, AggregateGroupByEachType) {
+  seedPeople();
+  std::string out = cli("QUARKDB>db.people.find({}).aggregate(\"MIN\" , \"age\").groupBy(\"address.city\")");
+  EXPECT_TRUE(has(out, "\"BLR\": 30")) << out;
+  EXPECT_TRUE(has(out, "\"DEL\": 36")) << out;
+  out = cli("QUARKDB>db.people.find({}).aggregate(\"SUM\" , \"age\").groupBy(\"address.city\")");
+  EXPECT_TRUE(has(out, "\"BLR\": 76")) << out;
+  EXPECT_TRUE(has(out, "\"DEL\": 79")) << out;
+  EXPECT_TRUE(has(out, "\"MUM\": 24")) << out;
+  out = cli("QUARKDB>db.people.find({}).aggregate(\"AVG\" , \"age\").groupBy(\"address.city\")");
+  EXPECT_TRUE(has(out, "\"BLR\": 38")) << out;
+  EXPECT_TRUE(has(out, "\"DEL\": 39.5")) << out;
+  out = cli("QUARKDB>db.people.find({}).aggregate(\"COUNT\" , \"age\").groupBy(\"address.city\")");
+  EXPECT_TRUE(has(out, "\"BLR\": 2")) << out;
+  EXPECT_TRUE(has(out, "\"DEL\": 2")) << out;
+  EXPECT_TRUE(has(out, "\"MUM\": 1")) << out;
+}
+
+TEST_F(CommandLineTest, AggregateGroupByNonStringKeysAndSelector) {
+  seedPeople();
+  std::string out = cli("QUARKDB>db.people.find({\"active\" : true}).aggregate(\"SUM\" , \"age\").groupBy(\"address.city\")");
+  EXPECT_TRUE(has(out, "\"BLR\": 76")) << out;
+  EXPECT_TRUE(has(out, "\"DEL\": 36")) << out;
+  EXPECT_FALSE(has(out, "MUM")) << out;
+  out = cli("QUARKDB>db.people.find({}).aggregate(\"SUM\" , \"age\").groupBy(\"active\")");
+  EXPECT_TRUE(has(out, "\"true\": 112")) << out;
+  EXPECT_TRUE(has(out, "\"false\": 67")) << out;
+  out = cli("QUARKDB>db.people.find({}).aggregate(\"COUNT\" , \"name\").groupBy(\"scores[0]\")");
+  EXPECT_TRUE(has(out, "\"10\": 1")) << out;
+  EXPECT_TRUE(has(out, "\"99\": 1")) << out;
+}
+
+TEST_F(CommandLineTest, AggregateGroupByWithNoGroupsPrintsEmptyObject) {
+  seedPeople();
+  std::string out = cli("QUARKDB>db.people.find({\"age\" : 99}).aggregate(\"MAX\" , \"age\").groupBy(\"address.city\")");
+  EXPECT_TRUE(has(out, "{}")) << out;
+  EXPECT_EQ(out.find('['), 0u);
+  out = cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"address\")");   // object key: skipped
+  EXPECT_TRUE(has(out, "{}")) << out;
+}
+
+TEST_F(CommandLineTest, AggregateGroupBySpacing) {
+  seedPeople();
+  std::string out = cli("QUARKDB>db.people.find({}).aggregate(\"MAX\",\"age\") .groupBy ( \" address.city \" ) ");
+  EXPECT_TRUE(has(out, "\"BLR\": 46")) << out;
+}
+
+TEST_F(CommandLineTest, AggregateGroupByErrors) {
+  seedPeople();
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy()"), "ERROR:Use groupBy("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy(city)"), "ERROR:Use groupBy("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"a\" , \"b\")"), "ERROR:Use groupBy("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"\")"), "ERROR:Empty group by element"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"a\").groupBy(\"b\")"), "ERROR:Nothing can follow groupBy("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"a\") x"), "ERROR:Use valid command"));   // must end with )
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"a\") x()"), "ERROR:Nothing can follow groupBy("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").group(\"a\")"), "ERROR:Only .groupBy("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").aggregate(\"MIN\" , \"age\")"), "ERROR:Only .groupBy("));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"a\""), "ERROR:Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.find({}).aggregate(\"MEDIAN\" , \"age\").groupBy(\"a\")"), "ERROR:Invalid aggregate type ->MEDIAN"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.ghost.find({}).aggregate(\"MAX\" , \"age\").groupBy(\"a\")"), "ERROR: Error reading list->ghost"));
+}

@@ -39,6 +39,7 @@ DBListReader::DBListReader() {
   this->compact = false;
   this->broken = false;
   this->oversized = false;
+  this->oom = false;
   this->buffer = NULL;
   this->bufferSize = 0;
 }
@@ -67,6 +68,7 @@ bool DBListReader::open(String fileName, int maxRecordSize) {
   opened = true;
   broken = false;
   oversized = false;
+  oom = false;
   return true;
 }
 
@@ -75,7 +77,7 @@ bool DBListReader::isCompact() {
 }
 
 int DBListReader::next(JsonDocument* doc, String* rawJson) {
-  if (!opened || broken) {
+  if (!opened || broken || oom) {
     return QUARKDB_RECORD_END;
   }
   if (!compact) {
@@ -84,6 +86,10 @@ int DBListReader::next(JsonDocument* doc, String* rawJson) {
       jsonString.trim();
       if (jsonString == "") {
         continue;
+      }
+      if (!DBMemoryUtils::hasRoomForRecord(jsonString)) {
+        oom = true;
+        return QUARKDB_RECORD_END;
       }
       if (deserializeJson(*doc, jsonString)) {
         return QUARKDB_RECORD_SKIP;
@@ -111,6 +117,10 @@ int DBListReader::next(JsonDocument* doc, String* rawJson) {
     oversized = true;
     return QUARKDB_RECORD_SKIP;
   }
+  if (!DBMemoryUtils::hasRoomForRecord(length)) {
+    oom = true;
+    return QUARKDB_RECORD_END;
+  }
   if (deserializeMsgPack(*doc, (const char*)buffer, length)) {
     return QUARKDB_RECORD_SKIP;
   }
@@ -126,6 +136,10 @@ bool DBListReader::truncated() {
 
 bool DBListReader::skippedOversized() {
   return oversized;
+}
+
+bool DBListReader::outOfMemory() {
+  return oom;
 }
 
 void DBListReader::close() {

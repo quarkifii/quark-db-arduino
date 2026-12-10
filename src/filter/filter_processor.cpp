@@ -99,7 +99,7 @@ bool DBFilterProcessor::filterParse(JsonObject rootFilter, JsonVariant jsonLineD
     if (isOperator) {
       jsonCheckObject = jsonLineDocument;
     } else {
-      jsonCheckObject = navigateJson(jsonLineDocument, keyStr.c_str());
+      jsonCheckObject = dbUtils->navigateJsonPath(jsonLineDocument, keyStr.c_str());
     }
     bool mismatch = false;
     if (isOperator) {
@@ -127,29 +127,4 @@ bool DBFilterProcessor::filterParse(JsonObject rootFilter, JsonVariant jsonLineD
   }
 
   return false;
-}
-// Navigate in the object to get the required value
-JsonVariant DBFilterProcessor::navigateJson(JsonVariant root, const char* path) {
-  JsonVariant current = root;
-  // Tokenize a copy so the caller's path string is not modified
-  String mainRefPath = String(path);
-  char* token = strtok((char*)mainRefPath.c_str(), ".");
-  bool valid = true;
-  while (token != NULL && valid) {
-    if (current.is<JsonObject>()) {
-      current = current[token];
-    } else if (current.is<JsonArray>() && dbUtils->isTokenDigit(token)) {
-      int index = atoi(token);
-      current = current[index];
-    } else {
-      valid = false;
-    }
-    token = strtok(NULL, ".");
-  }
-
-  if (!valid) {
-    // Null variant; must not point into a local JsonDocument destroyed on return
-    return JsonVariant();
-  }
-  return current;
 }

@@ -36,12 +36,6 @@ static uint32_t mockRandom() {
   return engine();
 }
 
-EspClass ESP;
-static uint32_t mockFreeHeap = 200000;
-
-uint32_t EspClass::getFreeHeap() const { return mockFreeHeap; }
-void EspClass::setFreeHeap(uint32_t bytes) { mockFreeHeap = bytes; }
-
 #if defined(ESP8266)
 uint32_t EspClass::random() const { return mockRandom(); }
 #elif defined(ESP32)

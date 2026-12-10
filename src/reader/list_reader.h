@@ -47,6 +47,7 @@ class DBListReader {
     bool compact;
     bool broken;
     bool oversized;
+    bool oom;
     uint8_t* buffer;
     size_t bufferSize;
   public:
@@ -56,12 +57,15 @@ class DBListReader {
     bool isCompact();
     // Next record into *doc. Returns QUARKDB_RECORD_OK, QUARKDB_RECORD_SKIP for
     // a corrupt or oversized record, or QUARKDB_RECORD_END when there are no
-    // more. For JSON lists *rawJson (when given) receives the original line.
+    // more (or when outOfMemory() stopped the scan). For JSON lists *rawJson
+    // (when given) receives the original line.
     int next(JsonDocument* doc, String* rawJson);
     // True when reading stopped at an incomplete frame (compact lists only)
     bool truncated();
     // True when a frame longer than maxRecordSize was skipped
     bool skippedOversized();
+    // True when reading stopped because the heap had no room for a record
+    bool outOfMemory();
     void close();
 };
 
