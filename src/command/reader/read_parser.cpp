@@ -38,10 +38,16 @@ ReadCommandParser::ReadCommandParser() {
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
   this->dbUtils = new DBUtils();
   this->readProcessor = NULL;
+  this->cacheManager = NULL;
 }
 
-void ReadCommandParser::init(DBReadProcessor* readProcessor) {
+ReadCommandParser::~ReadCommandParser() {
+  delete dbUtils;
+}
+
+void ReadCommandParser::init(DBReadProcessor* readProcessor, DBCacheManager* cacheManager) {
   this->readProcessor = readProcessor;
+  this->cacheManager = cacheManager;
 }
 
 // Process find(filter) with its optional .aggregate(..).groupBy(..) chain
@@ -218,7 +224,7 @@ String ReadCommandParser::processGet(String listName, String filter) {
   }
   serializeJsonPretty(resultDocument, Serial);
   Serial.println("");
-  return recordsRetrievedMessage(total);
+  return recordsRetrievedMessage(total) + cacheTag(listName);
 }
 // Process list get within a time range from a timestamp list
 String ReadCommandParser::processGetRange(String listName, String filter, long long startTime, long long endTime, bool ascending) {
@@ -232,7 +238,7 @@ String ReadCommandParser::processGetRange(String listName, String filter, long l
   }
   serializeJsonPretty(resultDocument, Serial);
   Serial.println("");
-  return recordsRetrievedMessage(total);
+  return recordsRetrievedMessage(total) + cacheTag(listName);
 }
 // Summary line printed after the records of a find
 String ReadCommandParser::recordsRetrievedMessage(int total) {
@@ -242,13 +248,20 @@ String ReadCommandParser::recordsRetrievedMessage(int total) {
   }
   return String(resCount) +"/" + String(total) + " Records Retrieved [max records set : " + String(maxRecords) + " bytes, max single record size set : " + String(maxRecordSize) + "bytes ]";
 }
+// Tells whether a result came from the memory copy of the list
+String ReadCommandParser::cacheTag(String listName) {
+  if (cacheManager != NULL && cacheManager->isCached(listName)) {
+    return " [cached]";
+  }
+  return "";
+}
 // Process list count from the db
 String ReadCommandParser::processGetCount(String listName) {
   int status = readProcessor->getRecordCount(listName);
   if (status == -1) {
     return "ERROR: Could not read list";
   }
-  return "Total Count -> " + String(status) + " [max records set : " + String(maxRecords) + ", max single record size set : " + String(maxRecordSize) + " ]";
+  return "Total Count -> " + String(status) + " [max records set : " + String(maxRecords) + ", max single record size set : " + String(maxRecordSize) + " ]" + cacheTag(listName);
 }
 
 // db.exportList("list", "file", true|false)

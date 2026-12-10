@@ -665,3 +665,135 @@ TEST_F(TimestampCommandLineTest, DeleteListRemovesMarker) {
   EXPECT_TRUE(has(cli("QUARKDB>db.delete(\"series\")"), "Successfully deleted ->series"));
   EXPECT_TRUE(SPIFFS.paths().empty());
 }
+
+// ------------------------------------------------------------ cache ------
+
+TEST_F(CommandLineTest, EnableAndDisableCache) {
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache(\"people\")"), "Failed to enable cache ->people"));
+  cli("QUARKDB>db.create(\"people\")");
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache(\"people\")"), "Successfully enabled cache ->people"));
+  EXPECT_TRUE(db.isListCached("people"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.people.add({\"name\":\"alice\",\"age\":30})"), "Successfully added to ->people"));
+
+  std::string count = cli("QUARKDB>db.people.count()");
+  EXPECT_TRUE(has(count, "Total Count -> 1")) << count;
+  EXPECT_TRUE(has(count, "[cached]")) << count;
+
+  SPIFFS.failOpen("r");  // served from memory
+  std::string found = cli("QUARKDB>db.people.find({\"age\" : 30})");
+  EXPECT_TRUE(has(found, "\"alice\"")) << found;
+  EXPECT_TRUE(has(found, "1/1 Records Retrieved")) << found;
+  EXPECT_TRUE(has(found, "[cached]")) << found;
+  SPIFFS.failOpen("r", false);
+
+  EXPECT_TRUE(has(cli("QUARKDB>db.disableCache(\"people\")"), "Successfully disabled cache ->people"));
+  EXPECT_FALSE(db.isListCached("people"));
+  count = cli("QUARKDB>db.people.count()");
+  EXPECT_TRUE(has(count, "Total Count -> 1")) << count;
+  EXPECT_FALSE(has(count, "[cached]")) << count;
+  EXPECT_TRUE(has(cli("QUARKDB>db.disableCache(\"people\")"), "Failed to disable cache ->people"));
+}
+
+TEST_F(CommandLineTest, CacheCommandValidation) {
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache(people)"), "Enclose list name in double quotes"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache(\"\")"), "Empty List Name"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache(\"bad name\")"), "alphanumeric"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache(\"x\""), "Use valid command"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.disableCache(\"bad name\")"), "alphanumeric"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.disableCache(x)"), "Enclose list name in double quotes"));
+  EXPECT_EQ(db.getCachedListCount(), 0);
+}
+
+TEST_F(CommandLineTest, SetCacheLimits) {
+  EXPECT_TRUE(has(cli("QUARKDB>db.setMaxCachedList(1)"), "Successfully set max cached lists -> 1"));
+  EXPECT_EQ(db.getMaxCachedList(), 1);
+  EXPECT_TRUE(has(cli("QUARKDB>db.setMaxCacheRecordsSize(2048)"), "Successfully set max cache records size -> 2048 bytes"));
+  EXPECT_EQ(db.getMaxCacheRecordsSize(), 2048);
+  EXPECT_TRUE(has(cli("QUARKDB>db.setMaxCachedList(abc)"), "ERROR:Invalid value"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.setMaxCachedList(-1)"), "ERROR:Invalid value"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.setMaxCachedList()"), "ERROR:Invalid value"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.setMaxCacheRecordsSize(\"2048\")"), "ERROR:Invalid value"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.setMaxCacheRecordsSize(2048"), "Use valid command"));
+  EXPECT_EQ(db.getMaxCachedList(), 1);
+  EXPECT_EQ(db.getMaxCacheRecordsSize(), 2048);
+  // values above the system limit are clamped, not rejected
+  std::string out = cli("QUARKDB>db.setMaxCachedList(99999)");
+  EXPECT_TRUE(has(out, "Successfully set max cached lists -> " + std::to_string(__QUARKDB_SYSTEM_MAX_CACHED_LISTS__))) << out;
+  EXPECT_EQ(db.getMaxCachedList(), __QUARKDB_SYSTEM_MAX_CACHED_LISTS__);
+  out = cli("QUARKDB>db.setMaxCacheRecordsSize(99999999999999)");
+  EXPECT_TRUE(has(out, "Successfully set max cache records size -> " + std::to_string(__QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__))) << out;
+  EXPECT_EQ(db.getMaxCacheRecordsSize(), __QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__);
+}
+
+TEST_F(CommandLineTest, ShowCache) {
+  std::string out = cli("QUARKDB>show cache");
+  EXPECT_TRUE(has(out, "Cache status [max lists : " + std::to_string(__QUARKDB_MAX_CACHED_LISTS__) +
+                            ", max records size : " + std::to_string(__QUARKDB_MAX_CACHE_RECORDS_SIZE__) +
+                            " bytes, cached lists : 0, cached records size : 0 bytes]")) << out;
+  seedPeople();
+  cli("QUARKDB>db.enableCache(\"people\")");
+  out = cli("QUARKDB>show cache");
+  EXPECT_TRUE(has(out, "cached lists : 1")) << out;
+  EXPECT_TRUE(has(out, "people : cached [5 records, " + std::to_string(db.getCacheRecordsSize()) + " bytes]")) << out;
+  cli("QUARKDB>db.setMaxCacheRecordsSize(10)");
+  out = cli("QUARKDB>show cache");
+  EXPECT_TRUE(has(out, "cached lists : 0")) << out;
+  EXPECT_TRUE(has(out, "people : enabled, file stored only")) << out;
+}
+
+TEST_F(CommandLineTest, CacheLimitReachedByCliAddIsNotAnError) {
+  cli("QUARKDB>db.create(\"log\")");
+  cli("QUARKDB>db.setMaxCacheRecordsSize(30)");
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache(\"log\")"), "Successfully enabled cache ->log"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.log.add({\"n\":1})"), "Successfully added to ->log"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.log.add({\"n\":2})"), "Successfully added to ->log"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.log.add({\"n\":3})"), "Successfully added to ->log"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.log.add({\"n\":4})"), "Successfully added to ->log"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.log.add({\"n\":5})"), "Successfully added to ->log"));
+  EXPECT_FALSE(db.isListCached("log"));
+  std::string count = cli("QUARKDB>db.log.count()");
+  EXPECT_TRUE(has(count, "Total Count -> 5")) << count;
+  EXPECT_FALSE(has(count, "[cached]")) << count;
+  EXPECT_TRUE(has(cli("QUARKDB>db.log.delete({\"n\" : {\"$gt\" : 2}})"), "Results Deleted Count [3]"));
+  count = cli("QUARKDB>db.log.count()");
+  EXPECT_TRUE(has(count, "Total Count -> 2")) << count;
+  EXPECT_TRUE(has(count, "[cached]")) << count;
+}
+
+TEST_F(CommandLineTest, EnableCacheWhenLimitsReachedReportsIt) {
+  seedPeople();
+  cli("QUARKDB>db.setMaxCachedList(0)");
+  std::string out = cli("QUARKDB>db.enableCache(\"people\")");
+  EXPECT_TRUE(has(out, "Successfully enabled cache ->people [not in memory yet, cache limits reached]")) << out;
+  EXPECT_FALSE(db.isListCached("people"));
+}
+
+TEST_F(CommandLineTest, ListsNamedLikeCacheCommandsWork) {
+  EXPECT_TRUE(has(cli("QUARKDB>db.create(\"enableCache\")"), "Successfully created ->enableCache"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache.add({\"a\":1})"), "Successfully added to ->enableCache"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache(\"enableCache\")"), "Successfully enabled cache ->enableCache"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.enableCache.count()"), "Total Count -> 1"));
+  EXPECT_TRUE(has(cli("QUARKDB>db.disableCache(\"enableCache\")"), "Successfully disabled cache ->enableCache"));
+}
+
+TEST_F(CommandLineTest, ShowListsHidesCacheMarkers) {
+  cli("QUARKDB>db.create(\"alpha\")");
+  cli("QUARKDB>db.enableCache(\"alpha\")");
+  ASSERT_TRUE(SPIFFS.exists(cachePath("alpha").c_str()));
+  std::string out = cli("QUARKDB>show lists");
+  EXPECT_TRUE(has(out, "Lists found are..\nalpha")) << out;
+  EXPECT_FALSE(has(out, "alpha\nalpha")) << out;
+}
+
+TEST_F(CommandLineTest, CacheEnabledFromCliSurvivesReset) {
+  seedPeople();
+  cli("QUARKDB>db.enableCache(\"people\")");
+  ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+  std::string out = cli("QUARKDB>show cache");
+  EXPECT_FALSE(has(out, "people")) << out;  // nothing is loaded until the list is used
+  out = cli("QUARKDB>db.people.count()");
+  EXPECT_TRUE(has(out, "Total Count -> 5")) << out;
+  EXPECT_TRUE(has(out, "[cached]")) << out;
+  out = cli("QUARKDB>show cache");
+  EXPECT_TRUE(has(out, "people : cached [5 records")) << out;
+}

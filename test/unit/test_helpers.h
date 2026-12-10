@@ -69,6 +69,11 @@ inline std::string tsState(int count, long long last, size_t size) {
   return "{\"count\":" + std::to_string(count) + ",\"last\":" + std::to_string(last) + ",\"size\":" + std::to_string(size) + "}\r\n";
 }
 
+// Marker file that persists "cache enabled" for a list across resets.
+inline std::string cachePath(const std::string& listName) {
+  return "/__quarkdb__/" + listName + ".cache";
+}
+
 // Resets the mocked SPIFFS and Serial and gives every test an initialised DB.
 class QuarkDBTest : public ::testing::Test {
  protected:

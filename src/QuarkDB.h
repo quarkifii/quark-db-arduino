@@ -31,6 +31,7 @@
 #include "sync/sync_config.h"
 #include "sync/oplog.h"
 #include "sync/sync_manager.h"
+#include "cache/cache_manager.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
@@ -48,8 +49,13 @@ class QuarkDB {
     CommandParser* commandParser;
     DBOplog oplog;
     DBSyncManager syncManager;
+    DBCacheManager* cacheManager;
+    void release();
   public:
     QuarkDB();
+    ~QuarkDB();
+    QuarkDB(const QuarkDB&) = delete;
+    QuarkDB& operator=(const QuarkDB&) = delete;
     bool init(byte mode);
     bool createList(String listName, bool isCompact = false);
     bool createTimedList(String listName);
@@ -82,7 +88,6 @@ class QuarkDB {
     void setMaxListCount(int maxListCount);
     int getMaxListCount();
     JsonDocument * getDBStat();
-
     // ---- Cloud backup over MQTT (see sync/sync_manager.h for the protocol) ----
     // Attach the transport and configuration. Lists still need enableListSync().
     bool enableSync(QuarkTransport* transport, const QuarkSyncConfig& config);
@@ -115,6 +120,19 @@ class QuarkDB {
     // Call in loop(): publishes a dbStatus report every 30s when connected,
     // regardless of whether list sync is enabled or disableSync() was called.
     bool reportStatus();
+
+    // Cached lists: records of an enabled list are kept in memory, within limits
+    bool enableCachedList(String listName);
+    bool disableCachedList(String listName);
+    bool isCachedListEnabled(String listName);
+    bool isListCached(String listName);
+    void setMaxCachedList(int maxCachedList);
+    void setMaxCacheRecordsSize(int maxCachedRecordsSize);
+    int getMaxCachedList();
+    int getMaxCacheRecordsSize();
+    int getCachedListCount();
+    int getCacheRecordsSize();
+    String getCacheStatus();
 };
 
 #endif

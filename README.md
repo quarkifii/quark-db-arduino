@@ -13,6 +13,7 @@ API and usage details can be found [here](/API.md)
 * Create, add, find (with `$eq`, `$gt`, `$gte`, `$lt`, `$lte`, `$eleMatch` and json paths into nested objects and arrays such as `person.age`, `scores[0]`, `a[0].b[5].c.f`), update and delete JSON documents in named lists
 * Aggregate functions `MAX`, `MIN`, `SUM`, `AVG` and `COUNT` over the matching documents, optionally grouped by another element (`getAggregate`, `getAggregateByGroup`, `.aggregate(..).groupBy(..)`)
 * **Timestamp series lists** for IoT data: `createTimedList("temps")` keeps records sorted and unique by their `_ts` (epoch milliseconds) key, with time range queries in ascending or descending order (`find({}).range(start, end, -1)`). See [Timestamp Series Lists](/API.md#timestamp-series-lists)
+* **Cached lists**: a plain JSON list can be held in memory as JSON objects so `getRecords`/`getRecordCount` never touch the file system and never parse anything. Writes (`addRecord`, `addRecords`, `updateRecords`, `deleteRecords`) still go to the file first and update memory afterwards. The number of cached lists and the bytes they may use are capped (defaults 2 lists / 4096 bytes) so the small heap of an ESP8266/ESP32 is never exhausted: a list that does not fit is simply served from the file. Which lists are cached is persisted on SPIFFS, so it survives a reset. See [Cached Lists](/API.md#cached-lists).
 * Same operations from a sketch (API) or from the serial monitor (`QUARKDB>` command line)
 * Lists stored as JSON lines, or *compact* lists stored as MessagePack
   (ArduinoJson `serializeMsgPack()`) for a smaller flash footprint, chosen per list (`createList("compact", true)`)
@@ -92,6 +93,14 @@ See [examples](examples) folder:
 Host unit tests (no board needed) live in [test](test); `./run_tests.sh`
 runs everything and `./run_tests.sh --cloud` runs the cloud backup tests. See
 [test/README.md](test/README.md).
+
+| Example | Shows |
+|---------|-------|
+| [basic-api](examples/basic-api) | Create a list, add, count, find, update, delete records through the API |
+| [basic-filter-data](examples/basic-filter-data) | Equality and comparison filters |
+| [advanced-filter-data](examples/advanced-filter-data) | Nested documents, arrays and `$eleMatch` |
+| [cached-list](examples/cached-list) | Cached lists: enable/disable, memory limits, falling back to the file |
+| [commandline](examples/commandline) | The `QUARKDB>` command line over the Serial Monitor |
 
 ## More Information
 

@@ -35,6 +35,7 @@
 #include "../reader/list_reader.h"
 #include "../reader/timestamp_list_reader.h"
 #include "timestamp_list_writer.h"
+#include "../cache/cache_manager.h"
 #include <vector>
 
 class DBWriteProcessor {
@@ -49,7 +50,9 @@ class DBWriteProcessor {
     DBUtils* dbUtils; 
     DBFilterProcessor* dbFilter; 
     DBWriteListener* listener;
+    DBTimestampListReader* timestampReader;
     DBTimestampListWriter* timestampWriter;
+    DBCacheManager* cacheManager;
     bool prepareListWrite(String* listName);
     bool createListInternal(String listName, bool isCompact, bool isTimestamp);
     int countJsonRecords(String listName);
@@ -71,6 +74,10 @@ class DBWriteProcessor {
     bool commitArchiveLists(File* in, size_t listCount);
   public:
     DBWriteProcessor(byte fileMode);
+    ~DBWriteProcessor();
+    DBWriteProcessor(const DBWriteProcessor&) = delete;
+    DBWriteProcessor& operator=(const DBWriteProcessor&) = delete;
+    void setCacheManager(DBCacheManager* cacheManager);
     bool createList(String listName, bool isCompact = false);
     bool createTimedList(String listName);
     bool deleteList(String listName);

@@ -40,6 +40,10 @@ DBFilterProcessor::DBFilterProcessor() {
   dbUtils = new DBUtils();
 }
 
+DBFilterProcessor::~DBFilterProcessor() {
+  delete dbUtils;
+}
+
 //Parse internal object in recursive support
 bool DBFilterProcessor::innerObjectParse(JsonPair kvx, JsonVariant jsonCheckObject) {
   bool innerMismatch = false;

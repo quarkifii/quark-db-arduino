@@ -272,7 +272,6 @@ extern EspClass ESP;
 #if defined(ESP32)
 uint32_t esp_random();
 #endif
-
 inline void delay(unsigned long) {}
 unsigned long millis();
 // Test hook: move the mock clock forward

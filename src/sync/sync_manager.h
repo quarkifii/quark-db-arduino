@@ -91,6 +91,7 @@
 #include <ArduinoJson.h>
 #include "../QuarkTransport.h"
 #include "../reader/read_processor.h"
+#include "../cache/cache_manager.h"
 #include "../utils/db_utils.h"
 #include "../writer/write_listener.h"
 #include "sync_config.h"
@@ -100,6 +101,7 @@ class DBSyncManager : public DBWriteListener {
   private:
     DBOplog* oplog;
     DBReadProcessor* readProcessor;
+    DBCacheManager* cacheManager;
     DBUtils* dbUtils;
     QuarkTransport* transport;
     QuarkSyncConfig config;
@@ -136,7 +138,7 @@ class DBSyncManager : public DBWriteListener {
   public:
     DBSyncManager();
     ~DBSyncManager();
-    void init(DBOplog* oplog, DBReadProcessor* readProcessor = NULL);
+    void init(DBOplog* oplog, DBReadProcessor* readProcessor = NULL, DBCacheManager* cacheManager = NULL);
     void setCoreConfig(int maxRecords, int maxRecordSize);
     bool enableSync(QuarkTransport* transport, const QuarkSyncConfig& config);
     void disableSync();

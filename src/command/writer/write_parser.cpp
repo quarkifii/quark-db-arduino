@@ -37,6 +37,10 @@ WriteCommandParser::WriteCommandParser() {
   this->writeProcessor = NULL;
 }
 
+WriteCommandParser::~WriteCommandParser() {
+  delete dbUtils;
+}
+
 void WriteCommandParser::init(DBWriteProcessor* writeProcessor) {
   this->writeProcessor = writeProcessor;
 }

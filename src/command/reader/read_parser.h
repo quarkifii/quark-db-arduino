@@ -25,6 +25,7 @@
 #ifndef QUARK_DB_READ_PARSER_H
 #define QUARK_DB_READ_PARSER_H
 #include "../../reader/read_processor.h"
+#include "../../cache/cache_manager.h"
 #include "../../utils/db_utils.h"
 #include <Arduino.h>
 
@@ -34,6 +35,8 @@ class ReadCommandParser {
     int maxRecordSize;
     DBUtils* dbUtils;
     DBReadProcessor* readProcessor;
+    DBCacheManager* cacheManager;
+    String cacheTag(String listName);
     String processGet(String listName , String filter);
     String processGetRange(String listName , String filter, long long startTime, long long endTime, bool ascending);
     String processRangeChain(String listName , String filter, String chain);
@@ -43,7 +46,10 @@ class ReadCommandParser {
     String recordsRetrievedMessage(int total);
   public:
     ReadCommandParser();
-    void init(DBReadProcessor* readProcessor);
+    ~ReadCommandParser();
+    ReadCommandParser(const ReadCommandParser&) = delete;
+    ReadCommandParser& operator=(const ReadCommandParser&) = delete;
+    void init(DBReadProcessor* readProcessor, DBCacheManager* cacheManager = NULL);
     String processFind(String listName , String command);
     String processGetCount(String listName);
     String processExportList(String command);

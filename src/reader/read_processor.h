@@ -34,6 +34,7 @@
 #include "timestamp_list_reader.h"
 #include "../writer/list_writer.h"
 #include "../aggregate/aggregate_processor.h"
+#include "../cache/cache_manager.h"
 
 class DBReadProcessor {
   private:
@@ -46,6 +47,7 @@ class DBReadProcessor {
     DBFilterProcessor* dbFilter; 
     DBAggregateProcessor* dbAggregate;
     DBTimestampListReader* timestampReader;
+    DBCacheManager* cacheManager;
     bool prepareListRead(String* listName);
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
     int queryJson(String listName, JsonDocument* filterDoc, JsonDocument* resultDocument, int limitRows);
@@ -62,6 +64,10 @@ class DBReadProcessor {
     bool parseAggregateRequest(String selector, String* aggregateElement, int aggregateType, JsonDocument* filterDoc);
   public:
     DBReadProcessor(byte fileMode);
+    ~DBReadProcessor();
+    DBReadProcessor(const DBReadProcessor&) = delete;
+    DBReadProcessor& operator=(const DBReadProcessor&) = delete;
+    void setCacheManager(DBCacheManager* cacheManager);
     int getRecordCount(String listName);
     int getRecords(String listName, String selector, JsonDocument* resultDoc , int limitRows);
     int exportList(String listName, String filePath, bool isCompact);

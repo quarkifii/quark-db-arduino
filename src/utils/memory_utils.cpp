@@ -107,3 +107,54 @@ bool DBMemoryUtils::hasRoomForRecord(const String& jsonString) {
 bool DBMemoryUtils::validateJsonPath(const String& path) {
   return path.length() > 0 && path.length() <= __QUARKDB_MAX_JSON_PATH_LEN__;
 }
+
+// True if holding `bytes` more record bytes as JSON objects leaves at least
+// __QUARKDB_CACHE_MIN_FREE_HEAP__ of free heap for the rest of the sketch
+bool DBMemoryUtils::heapAllows(size_t bytes) {
+  return getFreeHeap() >= bytes * __QUARKDB_CACHE_HEAP_FACTOR__ + __QUARKDB_CACHE_MIN_FREE_HEAP__;
+}
+
+// Number of lists allowed in memory, kept within 0 and the system limit
+int DBMemoryUtils::clampMaxCachedLists(int maxCachedLists) {
+  if (maxCachedLists < 0) {
+    return 0;
+  }
+  if (maxCachedLists > __QUARKDB_SYSTEM_MAX_CACHED_LISTS__) {
+    Serial.println("WARN:Max cached lists limited to system limit ->" + String(__QUARKDB_SYSTEM_MAX_CACHED_LISTS__));
+    return __QUARKDB_SYSTEM_MAX_CACHED_LISTS__;
+  }
+  return maxCachedLists;
+}
+
+// Record bytes allowed in memory, kept within 0 and the system limit
+int DBMemoryUtils::clampMaxCacheRecordsSize(int maxCacheRecordsSize) {
+  if (maxCacheRecordsSize < 0) {
+    return 0;
+  }
+  if (maxCacheRecordsSize > __QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__) {
+    Serial.println("WARN:Max cache records size limited to system limit ->" + String(__QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__));
+    return __QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__;
+  }
+  return maxCacheRecordsSize;
+}
+
+// Record bytes that may still be added before the size limit is reached
+size_t DBMemoryUtils::remainingBudget(size_t usedBytes, int maxCacheRecordsSize) {
+  size_t maxBytes = maxCacheRecordsSize > 0 ? (size_t)maxCacheRecordsSize : 0;
+  return maxBytes > usedBytes ? maxBytes - usedBytes : 0;
+}
+
+// True if the record bytes in memory are within the size limit
+bool DBMemoryUtils::withinBudget(size_t usedBytes, int maxCacheRecordsSize) {
+  return usedBytes <= (maxCacheRecordsSize > 0 ? (size_t)maxCacheRecordsSize : 0);
+}
+
+// True if `bytes` more record bytes would still be within the size limit
+bool DBMemoryUtils::fitsBudget(size_t usedBytes, size_t bytes, int maxCacheRecordsSize) {
+  return withinBudget(usedBytes + bytes, maxCacheRecordsSize);
+}
+
+// True if one more list may be held in memory
+bool DBMemoryUtils::listSlotFree(int loadedLists, int maxCachedLists) {
+  return loadedLists < maxCachedLists;
+}

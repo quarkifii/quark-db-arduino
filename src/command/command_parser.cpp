@@ -36,6 +36,11 @@
 //QUARKDB>db.importList("test", "test.jsonl", false)
 //QUARKDB>db.exportAll("quarkdb-export.dm")
 //QUARKDB>db.importAll("quarkdb-export.dm")
+//QUARKDB>db.enableCache("test")
+//QUARKDB>db.disableCache("test")
+//QUARKDB>db.setMaxCachedList(2)
+//QUARKDB>db.setMaxCacheRecordsSize(2048)
+//QUARKDB>show cache
 // Read commands (find, count, exportList, exportAll) are handled by
 // reader/read_parser.cpp and write commands (create, add, update, delete,
 // importList, importAll) by writer/write_parser.cpp
@@ -47,6 +52,8 @@
 #include "../writer/write_processor.h"
 #include "../utils/db_utils.h"
 #include <ArduinoJson.h>
+#include <limits.h>
+#include <stdlib.h>
 
 CommandParser::CommandParser(byte mode) {
   this->fileMode = mode;
@@ -56,16 +63,24 @@ CommandParser::CommandParser(byte mode) {
   this->maxListCount = __QUARKDB_MAX_LIST_COUNT__;
   this->readProcessor = NULL;
   this->writeProcessor = NULL;
+  this->cacheManager = NULL;
   dbUtils = new DBUtils();
   readParser = new ReadCommandParser();
   writeParser = new WriteCommandParser();
 }
 
-//Initialize
-void CommandParser::init(DBReadProcessor* readProcessor, DBWriteProcessor* writeProcessor) {
+CommandParser::~CommandParser() {
+  delete writeParser;
+  delete readParser;
+  delete dbUtils;
+}
+
+//Initialize. The processors and the cache manager are not owned.
+void CommandParser::init(DBReadProcessor* readProcessor, DBWriteProcessor* writeProcessor, DBCacheManager* cacheManager) {
   this->readProcessor = readProcessor;
   this->writeProcessor = writeProcessor;
-  readParser->init(readProcessor);
+  this->cacheManager = cacheManager;
+  readParser->init(readProcessor, cacheManager);
   writeParser->init(writeProcessor);
 }
 
@@ -100,6 +115,12 @@ String CommandParser::processCommand(String cmd) {
   if (mainRefCommand.startsWith("show lists")) {
     return readProcessor->getListNames();
   }
+  if (mainRefCommand.startsWith("show cache")) {
+    if (cacheManager == NULL) {
+      return "ERROR:Cache not available";
+    }
+    return cacheManager->getCacheStatus();
+  }
   // db.create(..) and db.delete(..) have one dot, list operations such as
   // db.<list>.add(..) have two, so a list named e.g. "createdItems" is not
   // mistaken for the create command
@@ -131,6 +152,24 @@ String CommandParser::processCommand(String cmd) {
       if (tokStr == "exportList") return readParser->processExportList(coreCmd);
       if (tokStr == "exportAll") return readParser->processExportAll(coreCmd);
       return writeParser->processImportAll(coreCmd);
+    }
+    if (tokenCount == 1 && dotCount == 1 && (tokStr == "enableCache" || tokStr == "disableCache")) {
+      String fullCommand = CommandUtils::sterilizeCommandPart(coreCmd);
+      if(fullCommand != "") return fullCommand;
+      String lName = CommandUtils::preProcessCommand(coreCmd);
+      if (lName.startsWith("ERROR:")) {
+        return lName;
+      }
+      return tokStr == "enableCache" ? processEnableCache(lName) : processDisableCache(lName);
+    }
+    if (tokenCount == 1 && dotCount == 1 && (tokStr == "setMaxCachedList" || tokStr == "setMaxCacheRecordsSize")) {
+      String fullCommand = CommandUtils::sterilizeCommandPart(coreCmd);
+      if(fullCommand != "") return fullCommand;
+      String value = preProcessNumberCommand(coreCmd);
+      if (value.startsWith("ERROR:")) {
+        return value;
+      }
+      return tokStr == "setMaxCachedList" ? processSetMaxCachedList(value) : processSetMaxCacheRecordsSize(value);
     }
     if (tokenCount == 1 && tokStr.length() > 0) {
       listName = tokStr;
@@ -177,6 +216,71 @@ String CommandParser::processListCommand(String listName, String command, String
     return writeParser->processUpdate(listName, json);
   }
   return writeParser->processDelete(listName, json);
+}
+
+// Preprocess command carrying a single non-negative number, e.g. db.setMaxCachedList(2)
+String CommandParser::preProcessNumberCommand(String command) {
+  String value = command.substring(command.indexOf("(") + 1, command.lastIndexOf(")"));
+  value.trim();
+  if (!dbUtils->isTokenDigit(value.c_str())) {
+    return "ERROR:Invalid value. Pass a positive number ->" + command;
+  }
+  return value;
+}
+// Process enabling the cache of a list
+String CommandParser::processEnableCache(String listName) {
+  listName.trim();
+  if (!dbUtils->validateListName(listName.c_str())) {
+    return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
+  }
+  if (cacheManager == NULL) {
+    return "ERROR:Cache not available";
+  }
+  if (cacheManager->enableList(listName)) {
+    if (cacheManager->isCached(listName)) {
+      return "Successfully enabled cache ->" + listName;
+    }
+    return "Successfully enabled cache ->" + listName + " [not in memory yet, cache limits reached]";
+  }
+  return "Failed to enable cache ->" + listName;
+}
+// Process disabling the cache of a list
+String CommandParser::processDisableCache(String listName) {
+  listName.trim();
+  if (!dbUtils->validateListName(listName.c_str())) {
+    return "ERROR:1 to 12 alphanumeric , _ , - characters allowed only ->" + listName;
+  }
+  if (cacheManager == NULL) {
+    return "ERROR:Cache not available";
+  }
+  if (cacheManager->disableList(listName)) {
+    return "Successfully disabled cache ->" + listName;
+  }
+  return "Failed to disable cache ->" + listName;
+}
+// Digits-only string to int, clamped so a huge number cannot overflow
+static int parseLimit(const String& value) {
+  long parsed = strtol(value.c_str(), NULL, 10);
+  if (parsed > INT_MAX) {
+    return INT_MAX;
+  }
+  return (int)parsed;
+}
+// Process setting the max number of cached lists
+String CommandParser::processSetMaxCachedList(String value) {
+  if (cacheManager == NULL) {
+    return "ERROR:Cache not available";
+  }
+  cacheManager->setMaxCachedLists(parseLimit(value));
+  return "Successfully set max cached lists -> " + String(cacheManager->getMaxCachedLists()) + " [system limit : " + String(__QUARKDB_SYSTEM_MAX_CACHED_LISTS__) + "]";
+}
+// Process setting the max cached record bytes
+String CommandParser::processSetMaxCacheRecordsSize(String value) {
+  if (cacheManager == NULL) {
+    return "ERROR:Cache not available";
+  }
+  cacheManager->setMaxCacheRecordsSize(parseLimit(value));
+  return "Successfully set max cache records size -> " + String(cacheManager->getMaxCacheRecordsSize()) + " bytes [system limit : " + String(__QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__) + " bytes]";
 }
 
 // Sets the max records shown by the CLI; "set max_records=" passes it on

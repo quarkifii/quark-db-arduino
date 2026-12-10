@@ -132,3 +132,18 @@ void loop() {
 //
 // Timestamp series lists (db.createTimedList("temps"), find({}).range(...))
 // are shown in the timestamp-series-commandline example
+//
+// cached lists: keep the records of a list in memory so finds and counts do not read the file.
+// command to set the limits of the cache (clamped to the system limits, defaults 2 lists / 4096 bytes)
+//QUARKDB>db.setMaxCachedList(2)
+//QUARKDB>db.setMaxCacheRecordsSize(2048)
+// command to enable the cache of a list (after db.create). The setting survives a reset.
+// A list that does not fit in the limits stays enabled and is served from the file until it fits
+//QUARKDB>db.enableCache("testMyList")
+// finds and counts answered from memory are tagged with [cached]
+//QUARKDB>db.testMyList.count()
+//QUARKDB>db.testMyList.find({"t1" : 21.4})
+// command to show which lists are cached and how much memory they use
+//QUARKDB>show cache
+// command to disable the cache of a list (it stays on file only until enabled again)
+//QUARKDB>db.disableCache("testMyList")

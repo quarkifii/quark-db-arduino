@@ -32,15 +32,38 @@
 #endif
 
 QuarkDB::QuarkDB() {
+  this->fileMode = 0;
   this->maxRecords = __QUARKDB_MAX_RECORDS__;
   this->maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
   this->maxListCount = __QUARKDB_MAX_LIST_COUNT__;
   this->readProcessor = nullptr;
   this->writeProcessor = nullptr;
   this->commandParser = nullptr;
+  this->cacheManager = nullptr;
   syncManager.init(&oplog);
   syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
 }
+
+QuarkDB::~QuarkDB() {
+  release();
+}
+
+// Frees the helpers created by init()
+void QuarkDB::release() {
+  delete commandParser;
+  delete readProcessor;
+  delete writeProcessor;
+  delete cacheManager;
+  commandParser = NULL;
+  readProcessor = NULL;
+  writeProcessor = NULL;
+  cacheManager = NULL;
+}
+
+// Initialises the DB. Calling it again starts over like a reset does: the
+// cache limits return to their defaults and the memory copies are dropped.
+// Lists whose cache was enabled stay enabled (the setting is persisted on
+// SPIFFS) and are loaded again on their first read/write.
 bool QuarkDB::init(byte fileMode) {
   this->fileMode = fileMode;
   if (this->fileMode == QUARKDB_SPIFFS_FILE_TYPE) {
@@ -56,13 +79,17 @@ bool QuarkDB::init(byte fileMode) {
     Serial.println("ERROR: File mode not supported now");
     return false;
   }
+  release();
+  this->cacheManager = new DBCacheManager();
   this->readProcessor = new DBReadProcessor(fileMode);
   this->writeProcessor = new DBWriteProcessor(fileMode);
   this->commandParser = new CommandParser(fileMode);
-  commandParser->init(readProcessor, writeProcessor);
+  readProcessor->setCacheManager(cacheManager);
+  writeProcessor->setCacheManager(cacheManager);
+  commandParser->init(readProcessor, writeProcessor, cacheManager);
   // Sync state is re-read from flash, as after a reboot
   oplog.reset();
-  syncManager.init(&oplog, readProcessor);
+  syncManager.init(&oplog, readProcessor, cacheManager);
   syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
   writeProcessor->setListener(&syncManager);
   return true;
@@ -148,7 +175,7 @@ int QuarkDB::getRecordCount(String listName) {
 }
 // Retrieves records as a JSON Array in the result document
 int QuarkDB::getRecords(String listName, String selector, JsonDocument* resultDocument) {
-    return readProcessor->getRecords(listName, selector, resultDocument, maxRecords);
+  return readProcessor->getRecords(listName, selector, resultDocument, maxRecords);
 }
 // Retrieves records as a JSON Array in the result document. Limit using maximum rows to return
 int QuarkDB::getRecords(String listName, String selector, JsonDocument* resultDocument , int limitRows) {
@@ -322,4 +349,101 @@ bool QuarkDB::reportStatus() {
     return false;
   }
   return syncManager.reportStatus();
+}
+
+// --------------------------------------------------------- cached lists ----
+
+// Keeps the records of an existing list in memory so reads do not touch the
+// file system. Writes still go to the file first. Call it after createList();
+// the setting is persisted, so it survives a reset. Returns false if the list
+// does not exist. A list that does not fit in the cache limits is still
+// enabled: it is served from the file until a later read or write finds that
+// it fits.
+bool QuarkDB::enableCachedList(String listName) {
+  if (cacheManager == nullptr) {
+    return false;
+  }
+  return cacheManager->enableList(listName);
+}
+
+// Drops the list from memory and serves it from the file again.
+// Returns false if the list was not enabled for caching.
+bool QuarkDB::disableCachedList(String listName) {
+  if (cacheManager == nullptr) {
+    return false;
+  }
+  return cacheManager->disableList(listName);
+}
+
+// True if the cache of the list is enabled (persisted), whether or not the
+// list is in memory right now
+bool QuarkDB::isCachedListEnabled(String listName) {
+  if (cacheManager == nullptr) {
+    return false;
+  }
+  return cacheManager->isEnabled(listName);
+}
+
+// True if the records of the list are currently held in memory
+bool QuarkDB::isListCached(String listName) {
+  if (cacheManager == nullptr) {
+    return false;
+  }
+  return cacheManager->isCached(listName);
+}
+
+// Maximum number of lists held in memory at the same time, clamped to
+// __QUARKDB_SYSTEM_MAX_CACHED_LISTS__
+void QuarkDB::setMaxCachedList(int maxCachedList) {
+  if (cacheManager != nullptr) {
+    cacheManager->setMaxCachedLists(maxCachedList);
+  }
+}
+
+// Maximum number of record bytes held in memory across all cached lists,
+// clamped to __QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__
+void QuarkDB::setMaxCacheRecordsSize(int maxCachedRecordsSize) {
+  if (cacheManager != nullptr) {
+    cacheManager->setMaxCacheRecordsSize(maxCachedRecordsSize);
+  }
+}
+
+int QuarkDB::getMaxCachedList() {
+  if (cacheManager == nullptr) {
+    return 0;
+  }
+  return cacheManager->getMaxCachedLists();
+}
+
+int QuarkDB::getMaxCacheRecordsSize() {
+  if (cacheManager == nullptr) {
+    return 0;
+  }
+  return cacheManager->getMaxCacheRecordsSize();
+}
+
+// Number of lists currently held in memory
+int QuarkDB::getCachedListCount() {
+  if (cacheManager == nullptr) {
+    return 0;
+  }
+  return cacheManager->getCachedListCount();
+}
+
+// Record bytes currently held in memory across all cached lists
+int QuarkDB::getCacheRecordsSize() {
+  if (cacheManager == nullptr) {
+    return 0;
+  }
+  return cacheManager->getCacheRecordsSize();
+}
+
+// Human readable status of the cache: the limits, what is in memory and,
+// per list used since the reset, whether it is in memory (same text as the
+// "show cache" CLI command)
+String QuarkDB::getCacheStatus() {
+  if (cacheManager == nullptr) {
+    return "";
+  }
+  return cacheManager->getCacheStatus();
 }

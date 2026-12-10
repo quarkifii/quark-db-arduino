@@ -73,6 +73,7 @@ static void readStorageStats(size_t& usedSpiffs, size_t& availableSpiffs, size_t
 DBSyncManager::DBSyncManager() {
   oplog = NULL;
   readProcessor = NULL;
+  cacheManager = NULL;
   dbUtils = new DBUtils();
   transport = NULL;
   enabled = false;
@@ -99,9 +100,10 @@ DBSyncManager::~DBSyncManager() {
   delete dbUtils;
 }
 
-void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor) {
+void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor, DBCacheManager* cacheManager) {
   this->oplog = oplog;
   this->readProcessor = readProcessor;
+  this->cacheManager = cacheManager;
   this->lastReportAt = millis();
 }
 
@@ -989,10 +991,16 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
     return false;
   }
   dbUtils->recoverList(s->name);
+  if (cacheManager != NULL) {
+    cacheManager->invalidate(s->name);
+  }
   if (!SPIFFS.rename(restoreFile, dbUtils->getNewFileName(s->name)) || !dbUtils->installNewFile(s->name)) {
     Serial.println("ERROR: Sync could not install snapshot ->" + s->name);
     abortRestore(s);
     return false;
+  }
+  if (cacheManager != NULL) {
+    cacheManager->removeList(s->name);
   }
   if (dbUtils->isTimestampList(s->name)) {
     dbUtils->clearTimestampState(s->name);

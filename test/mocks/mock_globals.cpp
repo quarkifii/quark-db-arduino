@@ -28,8 +28,8 @@
 #include <random>
 
 HardwareSerial Serial;
-fs::MockFS SPIFFS;
 EspClass ESP;
+fs::MockFS SPIFFS;
 
 static uint32_t mockRandom() {
   static std::mt19937 engine{std::random_device{}()};

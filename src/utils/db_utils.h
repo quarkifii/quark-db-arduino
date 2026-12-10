@@ -66,6 +66,7 @@ class DBUtils {
     String getTempFileName(String listName);
     String getNewFileName(String listName);
     String getTimestampMarkerFileName(String listName);
+    String getCacheMarkerFileName(String listName);
     bool isTimestampList(String listName);
     bool readTimestampState(String listName, int* count, long long* lastTimestamp, size_t* fileSize);
     bool writeTimestampState(String listName, int count, long long lastTimestamp, size_t fileSize);

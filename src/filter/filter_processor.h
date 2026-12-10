@@ -33,6 +33,9 @@ class DBFilterProcessor {
     bool innerObjectParse(JsonPair kvx,JsonVariant jsonCheckObject);
   public:
     DBFilterProcessor();
+    ~DBFilterProcessor();
+    DBFilterProcessor(const DBFilterProcessor&) = delete;
+    DBFilterProcessor& operator=(const DBFilterProcessor&) = delete;
     bool filterParse(JsonObject rootFilter , JsonVariant jsonLineDocument ,bool isArray);
 };
 

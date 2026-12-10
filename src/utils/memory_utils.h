@@ -20,11 +20,12 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Memory utilities and resource limit helpers:
+// Memory utilities, resource limit helpers, and cache memory rules:
 // - Heap planning for operations that load data into memory (importList
 //   loads a whole file, importAll one list section of an archive at a time).
 // - Per-record / per-group heap headroom checks and JSON path length limits
 //   that keep a scan or aggregate command from running the board out of memory.
+// - Cache limits, clamping, and heap headroom rules for cached lists.
 #ifndef QUARK_DB_MEMORY_UTILS_H
 #define QUARK_DB_MEMORY_UTILS_H
 #include <Arduino.h>
@@ -41,6 +42,27 @@
 // allocation QuarkDB makes during a scan or aggregate; below it the
 // operation is refused, not attempted
 #define __QUARKDB_MIN_FREE_HEAP__  4096
+
+// Cached lists (see cache/cache_manager.h). Defaults used until changed with
+// setMaxCachedList() / setMaxCacheRecordsSize(), and the hard system limits
+// those setters are clamped to. The limits are deliberately small: the heap
+// on an ESP8266 is about 40 KB and every cached byte is taken from it.
+#define __QUARKDB_MAX_CACHED_LISTS__  2
+#define __QUARKDB_MAX_CACHE_RECORDS_SIZE__  4096
+// Free heap (ESP.getFreeHeap()) that must remain after a list is loaded into
+// the cache, so caching never starves the rest of the sketch.
+#if defined (ESP8266)
+#define __QUARKDB_SYSTEM_MAX_CACHED_LISTS__  4
+#define __QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__  16384
+#define __QUARKDB_CACHE_MIN_FREE_HEAP__  8192
+#else
+#define __QUARKDB_SYSTEM_MAX_CACHED_LISTS__  8
+#define __QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__  65536
+#define __QUARKDB_CACHE_MIN_FREE_HEAP__  16384
+#endif
+// Heap taken by records held as JSON objects, relative to their JSON text
+// (a slot per value plus the strings; keys are shared between records)
+#define __QUARKDB_CACHE_HEAP_FACTOR__  2
 
 class DBMemoryUtils {
   public:
@@ -64,6 +86,14 @@ class DBMemoryUtils {
     static bool hasRoomForRecord(size_t recordBytes);
     static bool hasRoomForRecord(const String& jsonString);
     static bool validateJsonPath(const String& path);
+    // Cache budget and heap headroom rules
+    static bool heapAllows(size_t bytes);
+    static int clampMaxCachedLists(int maxCachedLists);
+    static int clampMaxCacheRecordsSize(int maxCacheRecordsSize);
+    static size_t remainingBudget(size_t usedBytes, int maxCacheRecordsSize);
+    static bool withinBudget(size_t usedBytes, int maxCacheRecordsSize);
+    static bool fitsBudget(size_t usedBytes, size_t bytes, int maxCacheRecordsSize);
+    static bool listSlotFree(int loadedLists, int maxCachedLists);
 };
 
 #endif

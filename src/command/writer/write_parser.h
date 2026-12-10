@@ -35,6 +35,9 @@ class WriteCommandParser {
     String parseSingleListNameCommand(String command, String* listName);
   public:
     WriteCommandParser();
+    ~WriteCommandParser();
+    WriteCommandParser(const WriteCommandParser&) = delete;
+    WriteCommandParser& operator=(const WriteCommandParser&) = delete;
     void init(DBWriteProcessor* writeProcessor);
     String processAdd(String listName , String jsonString);
     String processUpdate(String listName , String updateCommand);
