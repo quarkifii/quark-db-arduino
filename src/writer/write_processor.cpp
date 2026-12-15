@@ -806,7 +806,23 @@ int DBWriteProcessor::importList(String listName, String filePath, bool isCompac
   if (SPIFFS.exists(markerFileName)) {
     SPIFFS.remove(markerFileName);
   }
+  if (listener != NULL) {
+    listener->onListReplaced(listName);
+  }
   return count;
+}
+
+// True when the subset is NULL (every list) or names the list
+static bool inSubset(const std::vector<String>* only, const String& listName) {
+  if (only == NULL) {
+    return true;
+  }
+  for (size_t i = 0; i < only->size(); i++) {
+    if ((*only)[i] == listName) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // ---- importAll ----
@@ -824,7 +840,7 @@ int DBWriteProcessor::importList(String listName, String filePath, bool isCompac
 // Phase 1: the table of contents. Every entry is checked (name, contiguous
 // byte ranges, room for the trailer) and every list named in it, as well as
 // every existing list, is recovered so no stale ".tmp"/".new" is around.
-bool DBWriteProcessor::readArchiveTable(File* in, String path, uint32_t* hash, size_t* listCount, uint32_t* totalRecords, size_t* largestSection) {
+bool DBWriteProcessor::readArchiveTable(File* in, String path, bool subset, uint32_t* hash, size_t* listCount, uint32_t* totalRecords, size_t* largestSection) {
   size_t fileSize = in->size();
   uint8_t countBytes[2];
   if (!DBFormatUtils::readBytes(*in, countBytes, 2, hash)) {
@@ -832,8 +848,11 @@ bool DBWriteProcessor::readArchiveTable(File* in, String path, uint32_t* hash, s
     return false;
   }
   *listCount = (size_t)countBytes[0] | ((size_t)countBytes[1] << 8);
-  if ((int)*listCount > maxListCount) {
-    Serial.println("ERROR:Export file has too many lists, at most " + String(maxListCount) + " (see setMaxListCount) ->" + path);
+  // A full import replaces every list with the archive's; a subset only
+  // adds or replaces the lists it names (checked by importLists())
+  int allowed = subset ? __QUARKDB_MAX_EXPORT_LISTS__ : maxListCount;
+  if ((int)*listCount > allowed) {
+    Serial.println("ERROR:Export file has too many lists, at most " + String(allowed) + " (see setMaxListCount) ->" + path);
     return false;
   }
   std::vector<String> existing;
@@ -876,7 +895,17 @@ bool DBWriteProcessor::readArchiveTable(File* in, String path, uint32_t* hash, s
 
 // Phase 2 for one list: load its section, check every record and write the
 // list's ".tmp" file
-bool DBWriteProcessor::stageArchiveSection(File* in, String path, DBArchiveEntry* entry, uint8_t* section, uint32_t* hash, uint32_t* recordCount) {
+bool DBWriteProcessor::stageArchiveSection(File* in, String path, DBArchiveEntry* entry, bool stage, uint8_t* section, uint32_t* hash, uint32_t* recordCount) {
+  if (!stage) {
+    // A list outside the subset: its bytes still count for the checksum
+    // that guards the whole archive, but nothing is written
+    if (!in->seek(entry->start) || !DBFormatUtils::readBytes(*in, section, entry->end - entry->start, hash)) {
+      Serial.println("ERROR:Export file is incomplete ->" + path);
+      return false;
+    }
+    *recordCount += entry->recordCount;
+    return true;
+  }
   String tempFileName = dbUtils->getTempFileName(entry->name);
   // Phase 1 removed every stale ".tmp", so one here is from this import
   if (SPIFFS.exists(tempFileName)) {
@@ -928,13 +957,13 @@ bool DBWriteProcessor::stageArchiveSection(File* in, String path, DBArchiveEntry
 }
 
 // Phase 2: every list, one section at a time through the same block
-bool DBWriteProcessor::stageArchiveSections(File* in, String path, size_t listCount, uint8_t* section, uint32_t* hash, uint32_t* recordCount) {
+bool DBWriteProcessor::stageArchiveSections(File* in, String path, size_t listCount, const std::vector<String>* only, uint8_t* section, uint32_t* hash, uint32_t* recordCount) {
   for (size_t i = 0; i < listCount; i++) {
     DBArchiveEntry entry;
     if (!DBFormatUtils::readArchiveEntryAt(*in, i, &entry)) {
       return false;
     }
-    if (!stageArchiveSection(in, path, &entry, section, hash, recordCount)) {
+    if (!stageArchiveSection(in, path, &entry, inSubset(only, entry.name), section, hash, recordCount)) {
       return false;
     }
   }
@@ -958,10 +987,10 @@ bool DBWriteProcessor::verifyArchiveTrailer(File* in, String path, uint32_t hash
 }
 
 // Removes whatever phase 2 or 3 left for the lists of the archive
-void DBWriteProcessor::discardArchiveLists(File* in, size_t listCount) {
+void DBWriteProcessor::discardArchiveLists(File* in, size_t listCount, const std::vector<String>* only) {
   for (size_t i = 0; i < listCount; i++) {
     DBArchiveEntry entry;
-    if (DBFormatUtils::readArchiveEntryAt(*in, i, &entry)) {
+    if (DBFormatUtils::readArchiveEntryAt(*in, i, &entry) && inSubset(only, entry.name)) {
       SPIFFS.remove(dbUtils->getTempFileName(entry.name));
       SPIFFS.remove(dbUtils->getNewFileName(entry.name));
     }
@@ -969,33 +998,50 @@ void DBWriteProcessor::discardArchiveLists(File* in, size_t listCount) {
 }
 
 // Phase 3: mark every staged list complete (".tmp" -> ".new"), remove the
-// lists that are not in the archive, then install the ".new" files
-bool DBWriteProcessor::commitArchiveLists(File* in, size_t listCount) {
+// lists that are not in the archive (full import only), then install the
+// ".new" files
+bool DBWriteProcessor::commitArchiveLists(File* in, size_t listCount, const std::vector<String>* only) {
   for (size_t i = 0; i < listCount; i++) {
     DBArchiveEntry entry;
-    if (!DBFormatUtils::readArchiveEntryAt(*in, i, &entry)
-        || !SPIFFS.rename(dbUtils->getTempFileName(entry.name), dbUtils->getNewFileName(entry.name))) {
+    if (!DBFormatUtils::readArchiveEntryAt(*in, i, &entry)) {
+      Serial.println("Error reading export file table");
+      discardArchiveLists(in, listCount, only);
+      return false;
+    }
+    if (!inSubset(only, entry.name)) {
+      continue;
+    }
+    if (!SPIFFS.rename(dbUtils->getTempFileName(entry.name), dbUtils->getNewFileName(entry.name))) {
       Serial.println("Error writing file ->" + entry.name);
-      discardArchiveLists(in, listCount);
+      discardArchiveLists(in, listCount, only);
       return false;
     }
   }
-  // Phase 1 recovered every list, so a ".new" now marks exactly the lists
-  // of the archive; every other list goes
   bool installed = true;
-  std::vector<String> existing;
-  if (dbUtils->listNames(&existing)) {
-    for (size_t i = 0; i < existing.size(); i++) {
-      if (!SPIFFS.exists(dbUtils->getNewFileName(existing[i])) && !deleteList(existing[i])) {
-        installed = false;
+  if (only == NULL) {
+    // Phase 1 recovered every list, so a ".new" now marks exactly the lists
+    // of the archive; every other list goes
+    std::vector<String> existing;
+    if (dbUtils->listNames(&existing)) {
+      for (size_t i = 0; i < existing.size(); i++) {
+        if (!SPIFFS.exists(dbUtils->getNewFileName(existing[i])) && !deleteList(existing[i])) {
+          installed = false;
+        }
       }
+    } else {
+      installed = false;
     }
-  } else {
-    installed = false;
   }
   for (size_t i = 0; i < listCount; i++) {
     DBArchiveEntry entry;
-    if (!DBFormatUtils::readArchiveEntryAt(*in, i, &entry) || !dbUtils->installNewFile(entry.name)) {
+    if (!DBFormatUtils::readArchiveEntryAt(*in, i, &entry)) {
+      installed = false;
+      continue;
+    }
+    if (!inSubset(only, entry.name)) {
+      continue;
+    }
+    if (!dbUtils->installNewFile(entry.name)) {
       // The ".new" file is kept so recoverList() can install it later
       Serial.println("Error replacing list ->" + entry.name);
       if (cacheManager != NULL) {
@@ -1015,6 +1061,9 @@ bool DBWriteProcessor::commitArchiveLists(File* in, size_t listCount) {
     } else if (SPIFFS.exists(markerFileName)) {
       SPIFFS.remove(markerFileName);
     }
+    if (listener != NULL) {
+      listener->onListReplaced(entry.name);
+    }
   }
   return installed;
 }
@@ -1022,6 +1071,69 @@ bool DBWriteProcessor::commitArchiveLists(File* in, size_t listCount) {
 // Replaces every list with the contents of an archive written by exportAll().
 // Returns the number of lists imported, or -1 on error.
 int DBWriteProcessor::importAll(String filePath) {
+  return importArchive(filePath, NULL);
+}
+
+// Adds or replaces only the named lists with their copies in the archive;
+// every other list, in the archive or on the device, is left as it is.
+// Every name must be in the archive. The archive is fully checked (its
+// checksum covers every list) before any list is touched.
+// Returns the number of lists imported, or -1 on error.
+int DBWriteProcessor::importLists(String filePath, const std::vector<String>& listNames) {
+  if (listNames.empty()) {
+    Serial.println("ERROR:No list to import");
+    return -1;
+  }
+  std::vector<String> names;
+  for (size_t i = 0; i < listNames.size(); i++) {
+    String listName = listNames[i];
+    listName.trim();
+    if (!dbUtils->validateListName(listName.c_str())) {
+      Serial.println("ERROR:List Name Invalid ->" + listName);
+      return -1;
+    }
+    if (inSubset(&names, listName)) {
+      Serial.println("ERROR:List named twice ->" + listName);
+      return -1;
+    }
+    names.push_back(listName);
+  }
+  return importArchive(filePath, &names);
+}
+
+// Every name of the subset is in the archive, and the lists it would newly
+// create fit within the max list count
+bool DBWriteProcessor::checkArchiveSubset(File* in, String path, size_t listCount, const std::vector<String>* only) {
+  for (size_t n = 0; n < only->size(); n++) {
+    bool found = false;
+    for (size_t i = 0; i < listCount && !found; i++) {
+      DBArchiveEntry entry;
+      found = DBFormatUtils::readArchiveEntryAt(*in, i, &entry) && entry.name == (*only)[n];
+    }
+    if (!found) {
+      Serial.println("ERROR:List not in export file ->" + (*only)[n] + " in " + path);
+      return false;
+    }
+  }
+  int existing = dbUtils->listCount();
+  if (existing < 0) {
+    return false;
+  }
+  int created = 0;
+  for (size_t n = 0; n < only->size(); n++) {
+    if (!SPIFFS.exists(dbUtils->getListFileName((*only)[n]))) {
+      created++;
+    }
+  }
+  if (existing + created > maxListCount) {
+    Serial.println("ERROR:List limit of " + String(maxListCount) + " reached, see setMaxListCount ->" + path);
+    return false;
+  }
+  return true;
+}
+
+// importAll (only NULL) or importLists (only = the subset)
+int DBWriteProcessor::importArchive(String filePath, const std::vector<String>* only) {
   String path = dbUtils->normalizeFilePath(filePath);
   if (path == "") {
     Serial.println("ERROR:Invalid file path ->" + filePath);
@@ -1045,7 +1157,8 @@ int DBWriteProcessor::importAll(String filePath) {
   size_t listCount = 0;
   uint32_t totalRecords = 0;
   size_t largestSection = 0;
-  if (!readArchiveTable(&in, path, &hash, &listCount, &totalRecords, &largestSection)
+  if (!readArchiveTable(&in, path, only != NULL, &hash, &listCount, &totalRecords, &largestSection)
+      || (only != NULL && !checkArchiveSubset(&in, path, listCount, only))
       || !DBMemoryUtils::hasHeapFor(largestSection, maxRecordSize, path)) {
     in.close();
     return -1;
@@ -1056,17 +1169,20 @@ int DBWriteProcessor::importAll(String filePath) {
     return -1;
   }
   uint32_t recordCount = 0;
-  bool staged = stageArchiveSections(&in, path, listCount, section, &hash, &recordCount)
+  bool staged = stageArchiveSections(&in, path, listCount, only, section, &hash, &recordCount)
                 && verifyArchiveTrailer(&in, path, hash, recordCount, totalRecords);
   free(section);
   if (!staged) {
-    discardArchiveLists(&in, listCount);
+    discardArchiveLists(&in, listCount, only);
     in.close();
     return -1;
   }
-  bool committed = commitArchiveLists(&in, listCount);
+  bool committed = commitArchiveLists(&in, listCount, only);
   in.close();
-  return committed ? (int)listCount : -1;
+  if (!committed) {
+    return -1;
+  }
+  return only != NULL ? (int)only->size() : (int)listCount;
 }
 
 // Sets the max records a list can hold; addRecord()/addRecords() refuse

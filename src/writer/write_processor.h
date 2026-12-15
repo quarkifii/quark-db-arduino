@@ -65,13 +65,15 @@ class DBWriteProcessor {
     bool loadFile(String path, uint8_t** data, size_t* size);
     int stageListFromFile(String path, bool isCompact, String tempFileName);
     bool installStagedList(String listName);
-    // importAll phases
-    bool readArchiveTable(File* in, String path, uint32_t* hash, size_t* listCount, uint32_t* totalRecords, size_t* largestSection);
-    bool stageArchiveSection(File* in, String path, DBArchiveEntry* entry, uint8_t* section, uint32_t* hash, uint32_t* recordCount);
-    bool stageArchiveSections(File* in, String path, size_t listCount, uint8_t* section, uint32_t* hash, uint32_t* recordCount);
+    // importAll / importLists phases
+    int importArchive(String filePath, const std::vector<String>* only);
+    bool readArchiveTable(File* in, String path, bool subset, uint32_t* hash, size_t* listCount, uint32_t* totalRecords, size_t* largestSection);
+    bool checkArchiveSubset(File* in, String path, size_t listCount, const std::vector<String>* only);
+    bool stageArchiveSection(File* in, String path, DBArchiveEntry* entry, bool stage, uint8_t* section, uint32_t* hash, uint32_t* recordCount);
+    bool stageArchiveSections(File* in, String path, size_t listCount, const std::vector<String>* only, uint8_t* section, uint32_t* hash, uint32_t* recordCount);
     bool verifyArchiveTrailer(File* in, String path, uint32_t hash, uint32_t recordCount, uint32_t totalRecords);
-    void discardArchiveLists(File* in, size_t listCount);
-    bool commitArchiveLists(File* in, size_t listCount);
+    void discardArchiveLists(File* in, size_t listCount, const std::vector<String>* only);
+    bool commitArchiveLists(File* in, size_t listCount, const std::vector<String>* only);
   public:
     DBWriteProcessor(byte fileMode);
     ~DBWriteProcessor();
@@ -88,6 +90,8 @@ class DBWriteProcessor {
     int addRecords(String listName, JsonArray documents);
     int importList(String listName, String filePath, bool isCompact);
     int importAll(String filePath);
+    // Adds or replaces only the named lists from an exportAll()/exportLists() archive
+    int importLists(String filePath, const std::vector<String>& listNames);
     void setMaxRecords(int maxRecords);
     void setMaxRecordSize(int maxRecords);
     void setMaxListCount(int maxListCount);

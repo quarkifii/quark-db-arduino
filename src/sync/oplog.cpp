@@ -118,6 +118,8 @@ SyncListState* DBOplog::allocate(const String& listName) {
       s->restoreChunk = 0;
       s->restoreInst = "";
       s->restoreSeq = 0;
+      s->restoreFormat = 0;
+      s->restoreLastTs = -1;
       return s;
     }
   }

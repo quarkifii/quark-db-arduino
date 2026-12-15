@@ -35,6 +35,9 @@ class DBWriteListener {
     virtual void onRecordsDeleted(const String& listName, const String& selectorJson, int count) = 0;
     virtual void onListDeleted(const String& listName) = 0;
     virtual void onListCreated(const String& listName) = 0;
+    // The whole content of an existing or new list was replaced at once
+    // (importList, importAll, importLists): no delta describes the change
+    virtual void onListReplaced(const String& /*listName*/) {}
 };
 
 #endif

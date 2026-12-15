@@ -22,6 +22,8 @@
 
 // Cloud backup protocol implementation, see sync_manager.h for the messages
 #include "sync_manager.h"
+#include "../reader/list_reader.h"
+#include "../writer/list_writer.h"
 #include <ArduinoJson.h>
 #include <FS.h>
 #if defined (ESP32)
@@ -100,11 +102,13 @@ DBSyncManager::~DBSyncManager() {
   delete dbUtils;
 }
 
-void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor, DBCacheManager* cacheManager) {
+void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor, DBCacheManager* cacheManager,
+                         DBWriteProcessor* writeProcessor) {
   this->oplog = oplog;
   this->readProcessor = readProcessor;
   this->cacheManager = cacheManager;
   this->lastReportAt = millis();
+  cloudTask.init(this, readProcessor, writeProcessor);
 }
 
 void DBSyncManager::setCoreConfig(int maxRecords, int maxRecordSize) {
@@ -121,7 +125,7 @@ bool DBSyncManager::enableSync(QuarkTransport* transport, const QuarkSyncConfig&
     Serial.println("ERROR: Sync topics must not be empty");
     return false;
   }
-  if (config.maxPayloadBytes < 64 || config.maxOplogBytes < 64 || config.maxInboundBytes < 64) {
+  if (config.maxPayloadBytes < 64 || config.maxOplogBytes < 64 || config.maxInboundBytes < 64 || config.taskChunkBytes < 64) {
     Serial.println("ERROR: Sync byte limits too small");
     return false;
   }
@@ -193,7 +197,19 @@ String DBSyncManager::header(const char* type, const String& listName, const Str
     head += ",\"dev\":\"" + jsonEscape(config.deviceId) + "\"";
   }
   head += ",\"inst\":\"" + inst + "\",\"mid\":" + String(mid);
+  // Ops on a timestamp list follow its rules (see "Messages" in API.md):
+  // the cloud has to know which list is one
+  if (listName.length() > 0 && dbUtils->isTimestampList(listName)) {
+    head += ",\"ts\":true";
+  }
   return head;
+}
+
+uint8_t DBSyncManager::listFormat(const String& listName) {
+  if (dbUtils->isTimestampList(listName)) {
+    return QUARKDB_SYNC_FORMAT_TIMESTAMP;
+  }
+  return dbUtils->isCompactList(listName) ? QUARKDB_SYNC_FORMAT_COMPACT : QUARKDB_SYNC_FORMAT_JSON;
 }
 
 bool DBSyncManager::restoreAllowed(SyncListState* s) {
@@ -299,6 +315,20 @@ void DBSyncManager::onListDeleted(const String& listName) {
   if (online()) {
     sendDrop(s, inst);
   }
+}
+
+// The list was replaced as a whole (import): the oplog cannot describe that,
+// so it is cleared and the sequence moves on. The next push then finds the
+// gap and sends a snapshot of the new content.
+void DBSyncManager::onListReplaced(const String& listName) {
+  if (!oplog->isEnabled(listName)) {
+    return;
+  }
+  SyncListState* s = oplog->get(listName);
+  oplog->clearLog(listName);
+  s->seq = s->seq + 1;
+  oplog->save(s);
+  afterLocalChange(listName, s->seq);
 }
 
 // A list created while its metadata still holds a live instance was lost
@@ -471,8 +501,9 @@ int DBSyncManager::pushSnapshot(SyncListState* s) {
     Serial.println("ERROR: Sync list missing ->" + s->name);
     return -1;
   }
-  File file = SPIFFS.open(fileName, "r");
-  if (!file) {
+  uint8_t format = listFormat(s->name);
+  DBListReader reader;
+  if (!reader.open(fileName, maxRecordSize)) {
     Serial.println("ERROR: Sync could not read list ->" + s->name);
     return -1;
   }
@@ -489,16 +520,25 @@ int DBSyncManager::pushSnapshot(SyncListState* s) {
   long count = 0;
   String docs;
   bool ok = true;
-  while (ok && file.available()) {
-    String line = file.readStringUntil('\n');
-    line.trim();
-    if (line == "") {
+  JsonDocument record;
+  String line;
+  int status;
+  // Same records as reads see: corrupt, torn or oversized ones are skipped,
+  // and so are lines of a timestamp list without a valid "_ts"
+  while (ok && (status = reader.next(&record, &line)) != QUARKDB_RECORD_END) {
+    if (status != QUARKDB_RECORD_OK || !record.is<JsonObject>()) {
       continue;
     }
-    // Same rule as reads: partial or corrupt lines are not records
-    JsonDocument check;
-    if (deserializeJson(check, line)) {
-      continue;
+    if (format == QUARKDB_SYNC_FORMAT_TIMESTAMP) {
+      long long timestamp = 0;
+      if (!dbUtils->getTimestamp(record[__QUARKDB_TS_KEY__], &timestamp)) {
+        continue;
+      }
+    }
+    if (reader.isCompact()) {
+      // Compact lists hold MessagePack: the cloud gets the same JSON a read returns
+      line = "";
+      serializeJson(record, line);
     }
     if (docs.length() > 0 && overhead + docs.length() + 1 + line.length() > limit) {
       mid = newMid();
@@ -515,7 +555,12 @@ int DBSyncManager::pushSnapshot(SyncListState* s) {
     crc = DBUtils::crc32(crc, "\n", 1);
     count++;
   }
-  file.close();
+  if (reader.outOfMemory()) {
+    // The snapshot would be incomplete; the last chunk, which commits it, is not sent
+    Serial.println("ERROR: Sync snapshot stopped, not enough free memory ->" + s->name);
+    ok = false;
+  }
+  reader.close();
   if (ok) {
     mid = newMid();
     ok = publish(header("snapshot", s->name, s->inst, mid) + tail + String(chunk) + ",\"last\":true,\"docs\":[" + docs +
@@ -759,6 +804,9 @@ bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
   if (type == "getReport") {
     return sendStatusReport();
   }
+  if (type == "pushImport" || type == "pushExport") {
+    return cloudTask.start(msg, type == "pushImport");
+  }
   if (!enabled) {
     return false;
   }
@@ -930,6 +978,9 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
     return false;
   }
   if (index == 0) {
+    // The restored copy is written in the local list's form
+    s->restoreFormat = listFormat(s->name);
+    s->restoreLastTs = QUARKDB_TS_OPEN_START;
     s->restoreInst = String(msg["inst"] | "");
     if (s->restoreInst.length() == 0) {
       Serial.println("ERROR: Sync snapshot without instance id, restore aborted ->" + s->name);
@@ -941,13 +992,15 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
     s->restoreSeq = msg["seq"].as<long>();
   }
   String restoreFile = dbUtils->getRestoreFileName(s->name);
-  File file = SPIFFS.open(restoreFile, index == 0 ? "w" : "a");
-  if (!file) {
+  DBListWriter writer;
+  if (!writer.open(restoreFile, s->restoreFormat == QUARKDB_SYNC_FORMAT_COMPACT, index != 0)) {
+    writer.close();
     Serial.println("ERROR: Sync could not stage snapshot ->" + s->name);
     abortRestore(s);
     return false;
   }
   bool ok = true;
+  const char* refused = NULL;
   JsonArray docs = msg["docs"].as<JsonArray>();
   for (JsonVariant doc : docs) {
     if (!doc.is<JsonObject>()) {
@@ -960,7 +1013,30 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
       ok = false;
       break;
     }
-    ok = file.println(line) == line.length() + 2;
+    if (maxRecords > 0 && s->restoreCount >= maxRecords) {
+      refused = "more records than max records";
+      break;
+    }
+    if (s->restoreFormat == QUARKDB_SYNC_FORMAT_TIMESTAMP) {
+      // Stored sorted and unique by "_ts", with "_ts" first, exactly as the
+      // writer keeps a timestamp list; anything else would break range reads
+      JsonObject object = doc.as<JsonObject>();
+      long long timestamp = 0;
+      if (!dbUtils->getTimestamp(object[__QUARKDB_TS_KEY__], &timestamp) || object.size() < 2) {
+        refused = "timestamp record without a valid \"" __QUARKDB_TS_KEY__ "\"";
+        break;
+      }
+      if (timestamp <= s->restoreLastTs) {
+        refused = "timestamp records not in ascending \"" __QUARKDB_TS_KEY__ "\" order";
+        break;
+      }
+      s->restoreLastTs = timestamp;
+      String stored;
+      dbUtils->serializeTimestampRecord(object, timestamp, stored);
+      ok = writer.writeJsonLine(stored);
+    } else {
+      ok = writer.writeRecord(doc);
+    }
     if (!ok) {
       break;
     }
@@ -968,7 +1044,14 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
     s->restoreCrc = DBUtils::crc32(s->restoreCrc, "\n", 1);
     s->restoreCount++;
   }
-  file.close();
+  if (!writer.close()) {
+    ok = false;
+  }
+  if (refused != NULL) {
+    Serial.println("ERROR: Sync snapshot refused, " + String(refused) + ", restore aborted ->" + s->name);
+    abortRestore(s);
+    return false;
+  }
   if (!ok) {
     Serial.println("ERROR: Sync snapshot too large or not writable, restore aborted ->" + s->name);
     abortRestore(s);
@@ -994,6 +1077,14 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
   if (cacheManager != NULL) {
     cacheManager->invalidate(s->name);
   }
+  // The cached state of a timestamp list is cleared before the content
+  // changes, so a power loss can never leave it describing the old file
+  if (s->restoreFormat == QUARKDB_SYNC_FORMAT_TIMESTAMP && dbUtils->isTimestampList(s->name) &&
+      !dbUtils->clearTimestampState(s->name)) {
+    Serial.println("ERROR: Sync could not install snapshot ->" + s->name);
+    abortRestore(s);
+    return false;
+  }
   if (!SPIFFS.rename(restoreFile, dbUtils->getNewFileName(s->name)) || !dbUtils->installNewFile(s->name)) {
     Serial.println("ERROR: Sync could not install snapshot ->" + s->name);
     abortRestore(s);
@@ -1001,9 +1092,6 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
   }
   if (cacheManager != NULL) {
     cacheManager->removeList(s->name);
-  }
-  if (dbUtils->isTimestampList(s->name)) {
-    dbUtils->clearTimestampState(s->name);
   }
   oplog->clearLog(s->name);
   s->inst = s->restoreInst;
@@ -1048,4 +1136,55 @@ bool DBSyncManager::topicMatches(const char* filter, const char* topic) {
     topic++;
   }
   return *topic == 0;
+}
+
+// ------------------------------------------------- cloud import/export ----
+
+void DBSyncManager::setHttpClient(QuarkHttpClient* http) {
+  cloudTask.setHttpClient(http);
+}
+
+bool DBSyncManager::processCloudTask() {
+  return cloudTask.process();
+}
+
+bool DBSyncManager::getCloudTaskInfo(JsonDocument* info) {
+  return cloudTask.getInfo(info);
+}
+
+void DBSyncManager::removeCloudTaskLeftovers() {
+  cloudTask.removeLeftovers();
+}
+
+bool DBSyncManager::cloudConnected() {
+  return transportConnected();
+}
+
+const QuarkSyncConfig& DBSyncManager::getConfig() {
+  return config;
+}
+
+size_t DBSyncManager::availableStorage() {
+  size_t usedSpiffs = 0;
+  size_t availableSpiffs = 0;
+  size_t totalSpiffs = 0;
+  uint32_t freeHeap = 0;
+  readStorageStats(usedSpiffs, availableSpiffs, totalSpiffs, freeHeap);
+  return availableSpiffs;
+}
+
+bool DBSyncManager::publishTask(JsonDocument& fields) {
+  JsonDocument message;
+  message["__quarkdb__msg__"] = true;
+  message["type"] = "task";
+  if (config.deviceId.length() > 0) {
+    message["dev"] = config.deviceId;
+  }
+  message["mid"] = newMid();
+  for (JsonPair field : fields.as<JsonObject>()) {
+    message[field.key()] = field.value();
+  }
+  String payload;
+  serializeJson(message, payload);
+  return publishPayload(payload);
 }

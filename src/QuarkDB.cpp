@@ -89,8 +89,9 @@ bool QuarkDB::init(byte fileMode) {
   commandParser->init(readProcessor, writeProcessor, cacheManager);
   // Sync state is re-read from flash, as after a reboot
   oplog.reset();
-  syncManager.init(&oplog, readProcessor, cacheManager);
+  syncManager.init(&oplog, readProcessor, cacheManager, writeProcessor);
   syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
+  syncManager.removeCloudTaskLeftovers();
   writeProcessor->setListener(&syncManager);
   return true;
 }
@@ -446,4 +447,22 @@ String QuarkDB::getCacheStatus() {
     return "";
   }
   return cacheManager->getCacheStatus();
+}
+
+// ------------------------------------------------- cloud import/export ----
+
+bool QuarkDB::enableCloudTasks(QuarkHttpClient* http) {
+  syncManager.setHttpClient(http);
+  return http != nullptr;
+}
+
+bool QuarkDB::processCloudTask() {
+  if (readProcessor == nullptr) {
+    return false;
+  }
+  return syncManager.processCloudTask();
+}
+
+bool QuarkDB::getCloudTaskInfo(JsonDocument* info) {
+  return syncManager.getCloudTaskInfo(info);
 }

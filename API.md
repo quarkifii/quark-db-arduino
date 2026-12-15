@@ -777,7 +777,10 @@ the other. The import is cautious:
   (bad file, full flash, power loss while reading) the existing list is left
   exactly as it was and the temporary file is discarded;
 * if a list of that name does not exist yet it is created, within the max
-  list count.
+  list count;
+* if the list has cloud sync enabled, its oplog is cleared and its sequence
+  number moves on, so the next sync sends the cloud a full snapshot of the
+  imported records (see [Cloud Import/Export Tasks](#cloud-importexport-tasks)).
 #### Using API
 ```arduino 
 bool iStatus = quarkDB.importList("testMyList", "inputfile.jsonl", false);  
@@ -802,6 +805,12 @@ MessagePack; the archive ends with a record count and a checksum, see
 [Storage formats](#storage-formats)). The same file name rules as for
 `exportList` apply; an existing file is overwritten and a partial file is
 removed on failure. Corrupt or incomplete records in a list are skipped.
+
+To put only some lists in the archive, use
+`DBReadProcessor::exportLists(path, names)` (lists in the given order; every
+name must exist) or a cloud `pushExport` with a `"lists"` array (see
+[Cloud Import/Export Tasks](#cloud-importexport-tasks)). The result has the
+same format and can be read by `importAll`.
 #### Using API
 ```arduino 
 bool eStatus = quarkDB.exportAll("quarkdb-export.dm");  
@@ -828,7 +837,14 @@ removed. Like `importList` it is cautious:
   loss) the temporary files are discarded and the DB is left as it was;
 * a power loss during the final replacement leaves each list either old or
   new; a list whose replacement was fully written is installed on its next
-  access, as after an interrupted update.
+  access, as after an interrupted update;
+* every imported list that has cloud sync enabled is sent to the cloud as a
+  full snapshot on its next sync, as for `importList`.
+
+To import only some lists of an archive, keeping every other list, use
+`DBWriteProcessor::importLists(path, names)` or a cloud `pushImport` with a
+`"lists"` array (see [Cloud Import/Export Tasks](#cloud-importexport-tasks)).
+The whole archive is still verified; only the named lists are installed.
 #### Using API
 ```arduino 
 bool iStatus = quarkDB.importAll("quarkdb-export.dm");  
@@ -1118,6 +1134,7 @@ A list never holds more than the max records setting (`setMaxRecords()` / `set m
 * Records are written with `_ts` as the first key (`{"_ts":1793640967000,...}`) so the timestamp of a stored line is read without parsing the whole document.
 * Anything other than an in-order add (out of order, replacement, update) rewrites the list once through the same crash safe `.tmp` -> `.new` -> `.jsonl` sequence as update/delete, so the file is always one contiguous block sorted by `_ts` without holes or duplicates.
 * Lines of a timestamp list without a valid `_ts` (for example a hand written file) are ignored by reads and counts and dropped by the next rewrite.
+* Cloud backup works for timestamp lists exactly as for plain lists (oplog, deltas, snapshots, restore). Their messages carry `"ts":true` so the cloud applies the timestamp rules, and a restore must keep the list sorted by `_ts` (see [Restore from Cloud](#restore-from-cloud) and [Messages](#messages)).
 
 ### Update Max Size for each Record
 #### Using API
@@ -1157,6 +1174,74 @@ quarkDB.setMaxListCount(20);
 QUARKDB>set max_list_count=20  
 out#  Successfully set to 20
 ```
+
+### Update Max List Count
+The number of lists the DB may hold, see
+[Maximum lists allowed in the DB](#2-maximum-lists-allowed-in-the-db).
+Values above the hard limit are capped at it; `getMaxListCount()` returns
+the value in effect.
+#### Using API
+```arduino 
+quarkDB.setMaxListCount(20);  
+``` 
+#### Command Line using Serial Monitor
+```  
+QUARKDB>set max_list_count=20  
+out#  Successfully set to 20
+```
+## Storage formats
+All lists live in `/__quarkdb__/<listName>.jsonl` in the file system. Next to
+a list file there may be a `<listName>.ts` marker (timestamp list, see
+[How Timestamp Lists are Stored](#how-timestamp-lists-are-stored)), a
+`<listName>.cache` marker ([Cached Lists](#cached-lists)) and, with cloud
+sync, `<listName>.sync` and `<listName>.oplog`
+([Oplog and Rollover](#oplog-and-rollover)).
+
+**JSON list (default).** One JSON document per line, terminated by `\r\n`,
+exactly as written by ArduinoJson `serializeJson()`. The file has no header;
+a file written by an earlier version of QuarkDB is a JSON list. A timestamp
+list is a JSON list sorted by `_ts`, with `_ts` as the first key of every line.
+
+**Compact list** (`createList(name, true)`). A 6 byte header
+`C1 51 44 42 43 01` (`0xC1 "QDBC" 0x01`) followed by one frame per record:
+```
+[uint16 length, little endian][length bytes of MessagePack][uint16 length]
+```
+The record bytes are produced by ArduinoJson `serializeMsgPack()` and read
+back with `deserializeMsgPack()`. The repeated length lets `addRecord()` check
+in constant time that the previous append completed; a record cut short by a
+power loss is ignored by reads and dropped when the list is next appended to
+or rewritten, just like a torn line in a JSON list. `0xC1` is the one byte
+MessagePack never uses, so a compact file is never mistaken for JSON.
+
+**Exported list files** (`exportList`) use exactly the same two formats, so a
+JSON export is a regular `.jsonl` file usable with other tools and a compact
+export can be copied straight back with `importList(.., true)`.
+
+**Archive** (`exportAll` / `importAll`). A 6 byte header `0xC1 "QDBA" 0x01`
+followed by a table of contents, one section per list and a trailer:
+```
+[uint16 listCount]
+listCount entries of 26 bytes:
+  [uint8 nameLength][12 bytes name, zero padded][uint8 flags]   bit 0 = compact, bit 1 = timestamp
+  [uint32 start][uint32 end][uint32 recordCount]                byte range of the list's section
+sections, contiguous and in table order (the first starts right after the table):
+  [uint16 length][MessagePack][uint16 length] ...               one frame per record
+'E' [uint32 recordCount][uint32 checksum]                        trailer
+```
+Integers are little endian. The checksum is FNV-1a (32 bit) over every byte
+after the header up to and including the trailer's `recordCount`. The table
+lets `importAll` load one list's bytes at a time (see
+[Design notes](#3-design-notes)); `exportAll` reads every list twice, once
+to measure the sections for the table and once to write them. An archive
+bundles at most `maxListCount` lists, never more than
+`__QUARKDB_MAX_EXPORT_LISTS__` (1000). The formats are implemented in
+`src/utils/format_utils.h`.
+
+An archive may also hold only some lists (`exportLists`, cloud `pushExport`
+with `"lists"`); the format is the same. `importLists` / cloud `pushImport`
+with `"lists"` verifies every section and the checksum but installs only the
+named lists (see [Cloud Import/Export Tasks](#cloud-importexport-tasks)).
 
 ## Cached Lists
 By default every read of a list scans its file on SPIFFS. A plain JSON list
@@ -1709,3 +1794,458 @@ Cloud to device, on `subscribeTopic`:
 | `{"__quarkdb__msg__":true,"type":"getReport"}` | Asks the device to immediately publish `dbStatus` (bypassing and resetting the 30-second `reportStatus()` timer). |
 
 For any issue please reach out to support@quarkifi.com or raise an issue
+
+## Cloud Backup over MQTT
+The device copy of a list is the master. The cloud keeps a backup snapshot
+of every list with sync enabled and applies the deltas the device publishes.
+Changes made while offline accumulate in a per list **oplog** on flash and
+are sent on the next connection. The device can also pull the cloud copy
+back, on demand or automatically after a flash wipe.
+
+The cloud side (a service that stores the snapshot and ops and answers the
+device) is out of scope of this library; the message formats it has to speak
+are listed below. A full sketch is in `examples/cloud-sync`. The same topic
+pair also carries the server driven import/export tasks, see
+[Cloud Import/Export Tasks](#cloud-importexport-tasks).
+
+### Include
+```arduino
+#include <PubSubClient.h>        // https://github.com/knolleary/pubsubclient
+#include <QuarkDB.h>
+#include <QuarkMqttTransport.h>  // QuarkTransport over PubSubClient (optional header)
+#include <QuarkEspHttpClient.h>  // only for cloud import/export tasks (optional header)
+```
+`QuarkMqttTransport.h` is not included by `QuarkDB.h`, so PubSubClient is
+only needed by sketches that use cloud backup. Any other MQTT client can be
+used by implementing the `QuarkTransport` interface from `QuarkTransport.h`
+(`connected()`, `publish()`, `subscribe()`, optional `maxPayloadSize()`);
+`QuarkDB.h` includes it together with the sync configuration types
+(`QuarkSyncConfig`, `QuarkListSyncOptions`, `QuarkRestoreMode`).
+
+### Enable Sync
+```arduino
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+QuarkMqttTransport transport(mqtt);   // QuarkMqttTransport(mqtt, /*retained=*/false)
+
+QuarkSyncConfig syncConfig;
+syncConfig.publishTopic = "devices/esp-1/quarkdb/out";   // device -> cloud
+syncConfig.subscribeTopic = "devices/esp-1/quarkdb/in";  // cloud -> device (MQTT wildcards allowed)
+syncConfig.deviceId = "esp-1";            // optional, added as "dev" to every message
+syncConfig.maxOplogBytes = 4096;          // per list oplog cap on flash (default 4096)
+syncConfig.maxPayloadBytes = 1024;        // largest MQTT payload built (default 1024)
+syncConfig.restoreOnMismatch = false;     // default restore policy (see below)
+syncConfig.queryTimeoutMs = 30000;        // re-query on the next change if the cloud never answered (0 = never)
+// limits against a misbehaving cloud (defaults shown)
+syncConfig.maxInboundBytes = 1024;        // longer inbound messages are dropped unparsed
+syncConfig.maxRestoreBytes = 65536;       // a restore staging more than this is aborted
+syncConfig.restoreTimeoutMs = 60000;      // a restore whose chunks stop coming is abandoned
+syncConfig.minCloudRequestIntervalMs = 5000;  // cloud "request" messages served at most once per interval per list
+// cloud import/export tasks (defaults shown, see Cloud Import/Export Tasks)
+syncConfig.taskChunkBytes = 2048;         // bytes per HTTP request, at least 64
+syncConfig.taskMaxBytes = 262144;         // largest archive pushImport accepts
+syncConfig.taskRetries = 3;               // retries per chunk
+syncConfig.taskTimeoutMs = 600000;        // longest a task may run
+syncConfig.taskUrlPrefix = "";            // when set, task URLs must start with it
+syncConfig.allowHttp = false;             // https:// only
+
+mqtt.setBufferSize(syncConfig.maxPayloadBytes + 64);   // PubSubClient defaults to 256 bytes
+mqtt.setCallback([](char* topic, uint8_t* payload, unsigned int length) {
+  quarkDB.handleMessage(topic, payload, length);
+});
+
+bool status = quarkDB.enableSync(&transport, syncConfig);
+```
+Returns `false` if the transport is `NULL`, a topic is empty, a byte limit
+is below 64 or `taskChunkBytes` is below 64. `disableSync()` detaches the transport; changes keep being
+logged. `isSyncEnabled()` tells whether a transport is attached.
+
+`maxPayloadBytes` is capped further by what the transport can carry
+(`QuarkMqttTransport` reports the PubSubClient buffer size minus the topic
+and header). A single record must fit in it.
+
+### Enable Sync for a List
+```arduino
+quarkDB.enableListSync("config");                      // inherit restoreOnMismatch
+QuarkListSyncOptions options;
+options.restore = QUARK_RESTORE_ON_MISMATCH;            // or QUARK_RESTORE_NEVER, QUARK_RESTORE_INHERIT
+quarkDB.enableListSync("telemetry", options);
+```
+The list must exist. The first call creates `/__quarkdb__/<list>.sync` with
+a random **instance id** that identifies this incarnation of the list to the
+cloud. From then on every `addRecord()`, `updateRecords()`,
+`deleteRecords()` and `deleteList()` (API or CLI) appends an entry with a
+**sequence number** and the operation type to `/__quarkdb__/<list>.oplog`.
+Sync settings persist on flash, so after a reboot changes are logged before
+`enableListSync()` is called again; calling it again only updates the
+options. `enableSync()` is not required for logging, only for publishing.
+
+Each list name also remembers, in `.sync`, the **history** of instance ids
+this device deleted on purpose with `deleteList()` (the newest 8) and a
+**lost** flag, set when `createList()` runs while the metadata still holds a
+live instance, i.e. the list file disappeared without `deleteList()`
+(corruption, manual removal). With that, the cloud's answer to a `query` is
+classified and the restore option only applies where a restore is actually
+the right thing:
+
+| cloud holds | meaning | device does |
+|-------------|---------|-------------|
+| the current instance | normal | sends the missing ops (or a snapshot after a rollover) |
+| the current instance, local list `lost` | data lost before a delete | restores when allowed, otherwise pushes a snapshot |
+| an instance in the history | deleted on purpose, cloud was never told | never restores: pushes a snapshot (or `drop` if the list no longer exists) |
+| an instance it never issued | no memory of it: flash wiped (or another device's copy) | restores when allowed, otherwise pushes a snapshot |
+| nothing | | pushes a snapshot |
+
+The restore option:
+* `QUARK_RESTORE_NEVER` (the default through `restoreOnMismatch = false`):
+  the device is master; the cloud copy is replaced by a snapshot.
+* `QUARK_RESTORE_ON_MISMATCH`: pull the cloud copy in the two cases above
+  and replace the local list with it, adopting the cloud instance id and
+  sequence number.
+* `QUARK_RESTORE_INHERIT`: use `QuarkSyncConfig::restoreOnMismatch`.
+
+The history is cleared as soon as the cloud is known to hold the current
+instance (it holds one copy per name, so older ids can no longer come back).
+`restoreFromCloud()` is explicit and always honoured.
+
+```arduino
+bool on = quarkDB.isListSyncEnabled("config");
+quarkDB.disableListSync("config");   // removes the oplog and metadata; the cloud copy is left as is
+```
+
+### Sync on Connection
+```arduino
+if (mqtt.connect("esp-1")) {
+  int lists = quarkDB.syncCloud();
+}
+```
+Call it every time the MQTT connection is (re)established. It subscribes to
+`subscribeTopic` and publishes a `query` for every synced list; the cloud
+answers with a `status` and the device then sends what is missing. Returns
+the number of lists queried, `-1` when offline or sync is not enabled.
+Lists deleted while offline are queried too (with an empty `inst`): if the
+cloud still holds an instance from the history the device sends a `drop`
+for it. A list waiting for restore chunks is left alone.
+
+While the connection is up every change is published right away (after a
+`query`/`status` round trip if the cloud state is not known yet). Changes
+made while offline, or whose publish failed, stay in the oplog and are sent
+on the next `syncCloud()` or with the next change.
+
+Nothing blocks: after `syncCloud()` a list is in state `queried` and changes
+made before the `status` arrives are only logged, never pushed blindly. The
+answer comes in through `handleMessage()` (i.e. `mqtt.loop()`), and the
+accumulated entries go out in order then. If no answer arrives within
+`queryTimeoutMs`, the next change sends a new `query` instead of waiting
+for the next `syncCloud()`.
+
+Instance ids are exchanged on every handshake: the `query` carries the
+device's id, the `status` the cloud's. After a flash wipe the recreated list
+gets a new id, the cloud still answers with the old one, and that mismatch
+is what decides between pulling the backup (`QUARK_RESTORE_ON_MISMATCH`,
+the device then adopts the cloud id and sequence number) and pushing the
+new, empty list (`QUARK_RESTORE_NEVER`).
+
+### Handle Cloud Messages
+```arduino
+void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
+  if (quarkDB.isQuarkDBMessage(topic, payload, length)) {
+    if (quarkDB.handleMessage(topic, payload, length)) {
+      return;
+    }
+  }
+  // ... other topics
+}
+```
+`isQuarkDBMessage(topic, payload, length)` and `isQuarkDBMessage(const char* topic, String payload)` parse the payload as JSON and return `true` when it is a JSON object with `"__quarkdb__msg__": true` (within `maxInboundBytes`), or `false` otherwise.
+
+`handleMessage(const char* topic, String payload)` is available too. Returns
+`true` if the message was on the subscribe topic, well formed, for a synced
+list and handled. Messages for other devices (a `dev` field that differs from
+`deviceId`) are ignored.
+
+### Defensive Behaviour
+The device is the only party that starts an exchange. Nothing loops, polls
+or retries on its own: every outbound message is caused by a local write,
+by `syncCloud()`, or by exactly one inbound message the device was waiting
+for. Against a misbehaving cloud:
+* a `status` is only acted on while the list is waiting for one (state
+  `queried`) and only if it carries the `mid` of that query, and only once;
+  anything else is ignored. An `ack` can only move the known cloud position
+  forward, only for a `mid` the device published, and never sends anything;
+* a `request` is served at most once per `minCloudRequestIntervalMs` per
+  list, never during a restore, and a `lost` list answers no request or ack
+  at all (it needs the `query`/`status` decision first);
+* `snapshot` chunks are only accepted while a restore is pending, in order,
+  with an instance id, up to `maxRestoreBytes`, and within
+  `restoreTimeoutMs` of the request, and the staged copy replaces the list
+  only when the `crc`/`count` of the last chunk match; anything else is
+  refused and the staging file is removed, the local list untouched. A timed out restore is
+  not retried (call `restoreFromCloud()` again if wanted);
+* inbound payloads longer than `maxInboundBytes` are dropped before they
+  are parsed; messages for unknown or invalid list names, unknown types, or
+  another `dev` are ignored;
+* the only unsolicited re-send is one `query` per `queryTimeoutMs`, and only
+  when a local change has something to sync.
+
+### Restore from Cloud
+```arduino
+int status = quarkDB.restoreFromCloud("config");   // 1 requested, 0 offline, -1 list not synced
+```
+Publishes a `restore` request; the cloud answers with `snapshot` chunks that
+`handleMessage()` stages in `/__quarkdb__/<list>.rst`. The last chunk must
+carry the integrity check of the whole snapshot, `crc` and `count` (see
+Messages); the device computes both while staging and **only installs the
+staged file** (with the same crash-safe swap as updates) **when they
+match**. A mismatch or a missing checksum discards the staged copy and
+leaves the local list untouched. Local changes made while waiting are
+discarded together with the oplog once installed. Snapshots that were not
+requested are ignored.
+
+The restored copy keeps the form of the local list, so every list form is
+backed up and restored the same way:
+* a plain JSON list gets the documents as JSON lines;
+* a compact list stays compact (the documents are written as MessagePack
+  frames behind the compact header);
+* a timestamp list stays a timestamp list: the documents must come in
+  ascending `_ts` order (across chunks too), each with a valid, unique `_ts`
+  and at least one other field, as `snapshot` messages from the device list
+  them. They are stored with `_ts` first and the list's cached state is
+  rebuilt. A snapshot that breaks these rules is refused and the local list
+  is left untouched, since an unsorted list would break range reads.
+
+A snapshot with more documents than the max records setting
+(`setMaxRecords()`) is refused for every list form.
+
+### Sync Status
+```arduino
+JsonDocument info;
+if (quarkDB.getSyncInfo("config", &info)) {
+  // info["inst"], info["seq"], info["cloudSeq"], info["state"] ("unknown" | "queried" | "insync" | "restoring"),
+  // info["pending"] (oplog entries the cloud does not have), info["restore"], info["history"], info["lost"],
+  // info["queryMid"] / info["restoreMid"] (open request the device waits an answer for, 0 = none), info["syncEnabled"]
+}
+```
+
+### Report Status
+```arduino
+void loop() {
+  mqtt.loop();
+  quarkDB.reportStatus();
+}
+```
+Call `reportStatus()` in `loop()`. Once `enableSync(&transport, config)` has attached a transport and topics, it publishes a `dbStatus` report every 30 seconds while connected (starting 30 seconds after `enableSync()`), regardless of whether any list has `enableListSync()` enabled or `disableSync()` was called. Returns `true` when a report was published, `false` otherwise.
+
+The cloud can also request an immediate report at any time by sending `{"__quarkdb__msg__":true,"type":"getReport"}` on `subscribeTopic`, which triggers `dbStatus` immediately and resets the 30-second timer.
+
+If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` and `coreConfig`, and `listConfig` is distributed across chunks without document data.
+
+### Oplog and Rollover
+* `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1}`
+* `/__quarkdb__/<list>.oplog`: one line per change, oldest first
+  ```
+  {"seq":1,"op":"add","doc":{"name":"alice","age":30}}
+  {"seq":2,"op":"update","sel":{"age":30},"doc":{"name":"alice","age":31},"n":1}
+  {"seq":3,"op":"delete","sel":{"name":"bob"},"n":1}
+  {"seq":4,"op":"drop"}
+  ```
+* When an append would exceed `maxOplogBytes` the oldest entries are dropped
+  (rollover). If the cloud later reports a sequence number that is no longer
+  in the oplog, or any other gap is found, the device sends the current
+  snapshot instead of the deltas. An entry larger than the cap is numbered
+  but not stored, which also results in a snapshot.
+* An import replaces the list wholesale: `importList()`, `importAll()`,
+  `importLists()` and a cloud `pushImport` clear the oplog of every imported
+  list that has sync enabled and move its sequence number on, so the next
+  sync finds the gap and sends a full snapshot (right away when connected).
+* The sequence counter in `.sync` is only refreshed every 32 changes (and
+  whenever an entry could not be stored); the newest oplog line carries the
+  real value and the counter is reconciled from it on load, so a change
+  costs one extra flash write, not two.
+
+### Messages
+All messages are JSON objects with `"__quarkdb__msg__": true` (added to every
+outbound message by the device), `type`, `list`, `inst` (and `dev` when
+configured). `list` and `inst` are absent from the database wide messages
+(`dbStatus`, `getReport`, `task`, `pushImport`, `pushExport`).
+`maxPayloadBytes` applies to every message the device sends.
+
+Messages about a **timestamp list** also carry `"ts":true` (in `query`,
+`op`, `snapshot` and `restore`). Its ops follow the timestamp list rules and
+the cloud has to apply them the same way:
+* `add` stores `doc` at its `_ts`, **replacing** a record that already has
+  that `_ts` (a plain list would get a second record);
+* `update` with no `_ts` in `doc`: every matching record **keeps its own
+  `_ts`** and gets the other fields of `doc`; with a `_ts` in `doc`: the one
+  matching record moves to that `_ts`, replacing a record already there;
+* `delete` works as for any list.
+
+A timestamp list's snapshot lists records in ascending `_ts` order, with
+`_ts` as the first key. Plain JSON lists and compact lists look the same
+to the cloud (documents as JSON); the storage form is local to the device.
+
+Every message the device publishes carries a numeric **message id** `mid`
+(unique per message, starting at a random value on each boot). The cloud
+correlates its answers to it, which is what keeps late or reordered answers
+from being applied to the wrong request:
+* a `status` must carry the `mid` of the query it answers; only the answer
+  to the query the device is currently waiting for is acted on, and only
+  once. A late answer to an earlier query is ignored;
+* every `snapshot` chunk answering a `restore` must carry the `mid` of that
+  `restore`; chunks of a superseded request are refused;
+* an `ack` names the `mid` of the `op` (or final `snapshot` chunk) it
+  acknowledges. The device maps it back to the sequence number that message
+  carried (it keeps the last 8 published messages per list) and moves the
+  known cloud position forward only, so acks can arrive in any order;
+  unknown, repeated or older mids change nothing.
+
+Device to cloud, on `publishTopic`:
+| Message | Meaning |
+|---------|---------|
+| `{"__quarkdb__msg__":true,"type":"query","list":"config","inst":"a1","seq":12,"mid":101}` | What does the cloud hold for this list? `inst` is `""` for a list the device deleted. |
+| `{"__quarkdb__msg__":true,"type":"op","list":"config","inst":"a1","seq":13,"mid":102,"op":"add","doc":{...}}` | One oplog entry. `op` is `add` (`doc`), `update` (`sel`, `doc`, `n`), `delete` (`sel`, `n`) or `drop` (the list was deleted; `inst` is the deleted instance). `sel` is the selector the cloud has to apply with the same matching rules as `getRecords()`. |
+| `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":103,"i":0,"last":true,"docs":[...],"crc":3421780262,"count":7}` | Full copy in chunks of at most `maxPayloadBytes`, each with its own `mid`. Chunk `0` replaces the cloud copy; the chunk with `last` commits it at `seq` and carries the integrity check: `count` documents in total and `crc`, the CRC-32 (IEEE, same as zlib's `crc32()`) over every document in compact JSON form followed by `\n`, in order, across all chunks. |
+| `{"__quarkdb__msg__":true,"type":"restore","list":"config","inst":"a1","seq":13,"mid":104}` | Please send your copy as `snapshot` chunks carrying this `mid`. |
+| `{"__quarkdb__msg__":true,"type":"dbStatus","mid":105,"i":0,"last":true,"storage":{...},"syncConfig":{"isSyncEnabled":true,...},"coreConfig":{...},"listConfig":[...]}` | Device status report sent every 30s by `reportStatus()` or immediately on `getReport`. `syncConfig.isSyncEnabled` reflects `isSyncEnabled()`. Chunked via `i`/`last` when exceeding `maxPayloadBytes` (`storage`/`syncConfig`/`coreConfig` on chunk `0`; `listConfig` entries across chunks without record data). |
+| `{"__quarkdb__msg__":true,"type":"task","taskId":"t42","task":"pushImport","stage":"progress","bytes":2048,"total":5120,"mid":106}` | Stage of a cloud import/export task: `init`, `progress`, then `done` or `error`. See [Cloud Import/Export Tasks](#cloud-importexport-tasks). |
+
+Cloud to device, on `subscribeTopic`:
+| Message | Meaning |
+|---------|---------|
+| `{"__quarkdb__msg__":true,"type":"status","list":"config","inst":"a1","seq":10,"mid":101}` | Answer to the `query` with that `mid`, acted on only while the device waits for it. `inst` `""` means the cloud has no copy. The device classifies `inst` against its current id, its history of deleted ids and the `lost` flag (table above) and sends the missing ops, a snapshot, a `restore` or a `drop`. Same instance and `seq` equal: nothing to do. |
+| `{"__quarkdb__msg__":true,"type":"ack","list":"config","mid":102}` | Acknowledges the message published with that `mid` (`inst` optional, must match if present). Moves the known cloud position forward to the seq that message carried, never backwards; never triggers a resend. |
+| `{"__quarkdb__msg__":true,"type":"request","list":"config","inst":"a1","from":34,"to":45}` | The cloud found a gap and asks for a range. Handled like a `status` with `seq` = `from - 1`: the device replays from `from` to its latest entry, or sends a snapshot when its oplog no longer reaches back to `from` (rolled over) or `from` is beyond what it ever issued. Throttled by `minCloudRequestIntervalMs`. |
+| `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":104,"i":0,"last":true,"docs":[...],"crc":...,"count":...}` | Answer to `restore`, same shape as above, every chunk carrying the `mid` of the `restore`. Chunks must arrive in order starting at `0`; `inst` is read from chunk `0`. The last chunk must carry `crc` and `count` computed as above; the device compares them with what it staged and installs the copy only on a match. Documents are compacted by the device before hashing, so the cloud's wire formatting does not matter, but the documents must be the compact strings it received from the device (key order and number formatting are part of the checksum). |
+| `{"__quarkdb__msg__":true,"type":"getReport"}` | Asks the device to immediately publish `dbStatus` (bypassing and resetting the 30-second `reportStatus()` timer). |
+| `{"__quarkdb__msg__":true,"type":"pushImport","taskId":"t42","url":"https://...","user":"u","pass":"p","lists":["config"]}` | Download the archive at `url` and import it (only `lists` when given). Accepted whether or not sync is enabled. |
+| `{"__quarkdb__msg__":true,"type":"pushExport","taskId":"t43","url":"https://...","user":"u","pass":"p"}` | Export (only `lists` when given) and upload to `url`. |
+
+## Cloud Import/Export Tasks
+
+The server can make the device import or export its database over HTTP(S).
+It sends a command on the MQTT subscribe topic used for cloud sync (see
+`QuarkSyncConfig`). The device then moves the archive file in chunks and
+reports every stage on the publish topic. The archive is the `exportAll()` /
+`importAll()` format, so a file uploaded by `pushExport` can be sent back
+with `pushImport`. Tasks work whether or not any list has sync enabled.
+
+### Setup
+
+```cpp
+#include <QuarkDB.h>
+#include <QuarkMqttTransport.h>
+#include <QuarkEspHttpClient.h>   // ESP8266HTTPClient / ESP32 HTTPClient
+
+QuarkEspHttpClient http;          // TLS certificate NOT verified by default
+...
+// http.setCACert(ROOT_CA_PEM);   // verify the server certificate instead
+quarkDB.enableSync(&transport, syncConfig);
+quarkDB.enableCloudTasks(&http);  // false if http is NULL
+
+void loop() {
+  mqtt.loop();
+  quarkDB.processCloudTask();     // one HTTP request per call; true while a task runs
+}
+```
+
+Any other HTTP stack can be used by implementing `QuarkHttpClient`
+(`src/QuarkHttpClient.h`): `getRange()` (a Range GET that writes the body to a
+`Stream`) and `postChunk()` (a POST with a `Content-Range` header).
+
+`QuarkSyncConfig` fields for tasks:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `taskChunkBytes` | 2048 | Bytes per HTTP request (at least 64). An upload holds one chunk in RAM |
+| `taskMaxBytes` | 262144 | Largest archive `pushImport` accepts |
+| `taskRetries` | 3 | Retries of one chunk before the task fails with `http` |
+| `taskTimeoutMs` | 600000 | Longest a task may run, including time paused while offline |
+| `taskUrlPrefix` | `""` | When set, only URLs starting with it are accepted |
+| `allowHttp` | `false` | Accept `http://` URLs as well as `https://` |
+
+### Commands (cloud to device)
+
+```json
+{"__quarkdb__msg__":true,"type":"pushImport","taskId":"t42","url":"https://files.example.com/db.dm","user":"u","pass":"p"}
+{"__quarkdb__msg__":true,"type":"pushImport","taskId":"t44","url":"https://files.example.com/db.dm","lists":["config","log"]}
+{"__quarkdb__msg__":true,"type":"pushExport","taskId":"t43","url":"https://files.example.com/upload","user":"u","pass":"p"}
+```
+
+* `taskId` (up to 64 characters) is echoed in every reply.
+* `url` (up to 512 characters) is required. `user` and `pass` are optional
+  HTTP Basic credentials. They stay in RAM only for the length of the task
+  and are never logged, published or written to flash.
+* `lists` is optional:
+  * Without it, `pushImport` replaces the whole database as `importAll()` does,
+    and `pushExport` exports every list.
+  * With it, `pushImport` adds or replaces only the named lists and keeps every
+    other list, and `pushExport` puts only the named lists in the archive.
+  * Every named list must exist: in the archive for an import, or on the
+    device for an export.
+* `dev` may name the device, as in the other cloud messages.
+
+**pushImport** downloads `url` to `/qdb_task.bin` with
+`Range: bytes=<from>-<to>` requests:
+* A `206` reply must carry `Content-Range`.
+* A server that ignores `Range` may answer the first request with `200` and the
+  whole file.
+* An interrupted chunk resumes where the data stopped.
+
+Once the file is complete, it is imported with all the checks of `importAll()`.
+If the import is refused, nothing in the database changes.
+
+**pushExport** exports to `/qdb_task.bin` and POSTs it in `taskChunkBytes`
+pieces, in order. Each piece has
+`Content-Type: application/octet-stream` and
+`Content-Range: bytes <from>-<to>/<total>`. Any `2xx` reply accepts a chunk.
+The server assembles the file from the ranges.
+
+### Stages (device to cloud)
+
+One `task` message is sent per stage:
+
+```json
+{"__quarkdb__msg__":true,"type":"task","taskId":"t42","task":"pushImport","stage":"init","bytes":0,"total":-1}
+{"__quarkdb__msg__":true,"type":"task","taskId":"t42","task":"pushImport","stage":"progress","bytes":2048,"total":5120}
+{"__quarkdb__msg__":true,"type":"task","taskId":"t42","task":"pushImport","stage":"done","bytes":5120,"total":5120,"lists":2}
+{"__quarkdb__msg__":true,"type":"task","taskId":"t43","task":"pushExport","stage":"error","error":"http","http":404,"bytes":0,"total":5120}
+```
+
+`init` is sent when the command is accepted, and `progress` after every
+chunk. `done` (with the number of lists imported or exported) or `error`
+ends the task. Nothing follows either one, so the server can then send the
+next command. Only one task runs at a time.
+
+| `error` | Cause |
+|---------|-------|
+| `busy` | Another task is running. Reported for the new `taskId` only; the running task carries on |
+| `badRequest` | Missing or invalid `taskId`, `url`, credentials or list names; a URL that is not `https://` or does not start with `taskUrlPrefix` |
+| `notSupported` | No HTTP client attached |
+| `http` | A chunk still failed after `taskRetries`; `http` holds the last status (negative for a connection error) |
+| `size` | The file is larger than `taskMaxBytes`, or its size is unknown or wrong |
+| `space` | Not enough free SPIFFS space for the download |
+| `storage` | The staging file could not be written or read |
+| `memory` | No heap for the upload buffer |
+| `import` | The downloaded archive was refused (corrupt, wrong format, missing list, list limit) |
+| `export` | The export failed (for example, a named list does not exist) |
+| `timeout` | The task ran longer than `taskTimeoutMs` |
+
+Notes:
+* Nothing blocks in the MQTT callback. The command only starts the task, and
+  each `processCloudTask()` call does at most one HTTP request.
+* While the MQTT connection is down, the task pauses (its timeout keeps
+  running), so the server always receives the stages.
+* `QuarkDB::init()` forgets a running task and removes its staging file.
+  After a reset the device sends no `done` or `error` for that task, so the
+  server needs its own timeout.
+* An imported list with cloud sync enabled gets a new sequence number and a
+  cleared oplog, and its next sync sends a full snapshot. The same applies to
+  local `importList()` / `importAll()`.
+* `getCloudTaskInfo(&doc)` fills `busy`, `step` (`idle`, `downloading`,
+  `importing`, `exporting`, `uploading`), `taskId`, `task`, `bytes`, `total`
+  and `httpClient`. It never includes the credentials.
+* The same subset operations are available locally:
+  `DBReadProcessor::exportLists(path, names)` and
+  `DBWriteProcessor::importLists(path, names)`.
+
+For any issue please reach out to xxxxxxxxxxxxxxxxxxx or raise an issue

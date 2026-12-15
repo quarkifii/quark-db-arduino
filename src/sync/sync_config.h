@@ -72,7 +72,27 @@ struct QuarkSyncConfig {
   unsigned long restoreTimeoutMs = 60000;
   // Cloud initiated "request" messages for one list are served at most once per interval
   unsigned long minCloudRequestIntervalMs = 5000;
+  // ---- cloud import/export tasks ("pushImport" / "pushExport") ----
+  // Bytes per HTTP request; one request per QuarkDB::processCloudTask()
+  size_t taskChunkBytes = 2048;
+  // Largest file a pushImport may download
+  size_t taskMaxBytes = 262144;
+  // A failing chunk is asked for again this many times before the task fails
+  int taskRetries = 3;
+  // A task still running after this long fails with "timeout"
+  unsigned long taskTimeoutMs = 600000;
+  // When not empty, only task URLs starting with this text are accepted
+  String taskUrlPrefix;
+  // Accept plain "http://" task URLs (https only by default)
+  bool allowHttp = false;
 };
+
+// Staging file of a cloud import/export task (outside the DB folder, at
+// most 31 characters). Removed when the task ends and by QuarkDB::init().
+#define __QUARKDB_TASK_FILE__  "/qdb_task.bin"
+// Longest accepted task id and task URL
+#define __QUARKDB_MAX_TASK_ID_LEN__  64
+#define __QUARKDB_MAX_TASK_URL_LEN__  512
 
 // Per list options passed to QuarkDB::enableListSync()
 struct QuarkListSyncOptions {

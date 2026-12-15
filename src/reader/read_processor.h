@@ -35,6 +35,7 @@
 #include "../writer/list_writer.h"
 #include "../aggregate/aggregate_processor.h"
 #include "../cache/cache_manager.h"
+#include <vector>
 
 class DBReadProcessor {
   private:
@@ -60,6 +61,7 @@ class DBReadProcessor {
     bool writeListSection(DBHashPrint* out, String listName, uint32_t expectedRecords);
     bool writeArchiveSections(DBHashPrint* out, std::vector<String>* names, std::vector<uint32_t>* recordCounts);
     bool writeArchiveTrailer(File* out, DBHashPrint* hashed, uint32_t totalRecords);
+    int exportArchive(String filePath, std::vector<String>* names);
     int queryAggregate(String listName, JsonDocument* filterDoc, String aggregateElement, String groupByElement, int aggregateType, DBAggregateGroups* groups);
     bool parseAggregateRequest(String selector, String* aggregateElement, int aggregateType, JsonDocument* filterDoc);
   public:
@@ -72,6 +74,8 @@ class DBReadProcessor {
     int getRecords(String listName, String selector, JsonDocument* resultDoc , int limitRows);
     int exportList(String listName, String filePath, bool isCompact);
     int exportAll(String filePath);
+    // Archive of only the named lists (same format as exportAll)
+    int exportLists(String filePath, const std::vector<String>& listNames);
     int getAggregate(String listName, String selector, String element, int aggregateType, double* result);
     int getAggregateByGroup(String listName, String selector, String aggregateElement, String groupByElement, int aggregateType, JsonDocument* resultDoc);
     int getRecordsInRange(String listName, String selector, long long startTime, long long endTime,

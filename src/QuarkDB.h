@@ -28,6 +28,7 @@
 #include "command/command_parser.h"
 #include "aggregate/aggregate_processor.h"
 #include "QuarkTransport.h"
+#include "QuarkHttpClient.h"
 #include "sync/sync_config.h"
 #include "sync/oplog.h"
 #include "sync/sync_manager.h"
@@ -120,6 +121,15 @@ class QuarkDB {
     // Call in loop(): publishes a dbStatus report every 30s when connected,
     // regardless of whether list sync is enabled or disableSync() was called.
     bool reportStatus();
+    // ---- Cloud import/export tasks (see sync/cloud_task.h) ----
+    // Attach the HTTP(S) client used by "pushImport"/"pushExport" messages
+    // (QuarkEspHttpClient on ESP8266/ESP32). Needs enableSync() for MQTT.
+    bool enableCloudTasks(QuarkHttpClient* http);
+    // Call in loop(): advances the running task by at most one HTTP request.
+    // Returns true while a task is running.
+    bool processCloudTask();
+    // State of the running task (never the credentials)
+    bool getCloudTaskInfo(JsonDocument* info);
 
     // Cached lists: records of an enabled list are kept in memory, within limits
     bool enableCachedList(String listName);

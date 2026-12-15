@@ -28,11 +28,25 @@
 // configured. Every message the device publishes also carries a unique
 // numeric message id "mid"; the cloud correlates its answers to it.
 //
+// Every list form is synced the same way. Plain JSON and compact lists look
+// the same to the cloud (documents as JSON); messages about a timestamp list
+// also carry "ts":true and its ops follow the timestamp list rules:
+//   add     stores the doc at its "_ts", replacing a record with that "_ts"
+//   update  without "_ts" in "doc": each match keeps its own "_ts" and gets
+//           the doc's other fields; with "_ts": the single match moves to
+//           that "_ts" (replacing a record already there)
+//   delete  as for any list
+// A timestamp snapshot lists its records in ascending "_ts" order, "_ts"
+// first; a restore into a timestamp list must too (ascending, unique, valid
+// "_ts" and at least one other field) or it is refused. A restore keeps the
+// local list's form (compact lists stay compact) and is refused when it
+// holds more than maxRecords documents.
+//
 // Device -> cloud (publishTopic)
 //   {"type":"query","list":"cfg","inst":"a1","seq":12,"mid":101}
 //       asks what the cloud holds; sent by syncCloud() and before the first
 //       push after a change. "inst" is "" for a deleted list (tombstone)
-//   {"type":"op","list":"cfg","inst":"a1","seq":13,"mid":102,"op":"add","doc":{..}}
+//   {"type":"op","list":"cfg","inst":"a1","seq":13,"mid":102,"op":"add","doc":{..}}   (+ "ts":true)
 //       one oplog entry ("add", "update" with "sel"+"doc"+"n", "delete"
 //       with "sel"+"n", or "drop" once the list was deleted)
 //   {"type":"snapshot","list":"cfg","inst":"a1","seq":13,"mid":103,"i":0,"last":true,"docs":[..],"crc":3421780262,"count":7}
@@ -80,6 +94,9 @@
 //   {"type":"getReport"}
 //       asks the device to immediately publish a chunked "dbStatus" report
 //       with storage, syncConfig, coreConfig and listConfig (without data)
+//   {"type":"pushImport",...} / {"type":"pushExport",...}
+//       cloud import/export task over HTTP(S), answered with "task"
+//       messages (stages init, progress, done or error); see cloud_task.h
 //
 // Defensive rules: nothing here loops or retries by itself. Every outbound
 // message is caused by a local change, by syncCloud(), or by exactly one
@@ -96,12 +113,15 @@
 #include "../writer/write_listener.h"
 #include "sync_config.h"
 #include "oplog.h"
+#include "cloud_task.h"
+#include "../writer/write_processor.h"
 
 class DBSyncManager : public DBWriteListener {
   private:
     DBOplog* oplog;
     DBReadProcessor* readProcessor;
     DBCacheManager* cacheManager;
+    DBCloudTask cloudTask;
     DBUtils* dbUtils;
     QuarkTransport* transport;
     QuarkSyncConfig config;
@@ -117,6 +137,7 @@ class DBSyncManager : public DBWriteListener {
     bool publishPayload(const String& payload);
     bool publish(const String& payload);
     String header(const char* type, const String& listName, const String& inst, unsigned long mid);
+    uint8_t listFormat(const String& listName);
     String statusHeader(long chunk, unsigned long mid);
     String statusMetaJson();
     String listStatusJson(const String& listName);
@@ -138,7 +159,8 @@ class DBSyncManager : public DBWriteListener {
   public:
     DBSyncManager();
     ~DBSyncManager();
-    void init(DBOplog* oplog, DBReadProcessor* readProcessor = NULL, DBCacheManager* cacheManager = NULL);
+    void init(DBOplog* oplog, DBReadProcessor* readProcessor = NULL, DBCacheManager* cacheManager = NULL,
+              DBWriteProcessor* writeProcessor = NULL);
     void setCoreConfig(int maxRecords, int maxRecordSize);
     bool enableSync(QuarkTransport* transport, const QuarkSyncConfig& config);
     void disableSync();
@@ -152,6 +174,18 @@ class DBSyncManager : public DBWriteListener {
     bool handleMessage(const char* topic, const String& payload);
     int restoreFromCloud(String listName);
     bool getSyncInfo(String listName, JsonDocument* info);
+    // ---- cloud import/export tasks (see cloud_task.h) ----
+    void setHttpClient(QuarkHttpClient* http);
+    bool processCloudTask();
+    bool getCloudTaskInfo(JsonDocument* info);
+    void removeCloudTaskLeftovers();
+    // Publishes {"__quarkdb__msg__":true,"type":"task","dev":..,"mid":..} plus
+    // the given fields, whether or not list sync is enabled
+    bool publishTask(JsonDocument& fields);
+    bool cloudConnected();
+    const QuarkSyncConfig& getConfig();
+    // Free SPIFFS bytes
+    static size_t availableStorage();
     // MQTT topic filter match with "+" and "#" wildcards
     static bool topicMatches(const char* filter, const char* topic);
     // DBWriteListener
@@ -160,6 +194,7 @@ class DBSyncManager : public DBWriteListener {
     void onRecordsDeleted(const String& listName, const String& selectorJson, int count);
     void onListDeleted(const String& listName);
     void onListCreated(const String& listName);
+    void onListReplaced(const String& listName);
 };
 
 #endif

@@ -21,6 +21,7 @@ API and usage details can be found [here](/API.md)
 * Back up and restore the whole database in one file (`exportAll`, `importAll`),
   validated with a checksum before anything is replaced
 * Cloud backup over MQTT (`QuarkMqttTransport.h` / `QuarkTransport.h`) with a per-list oplog for offline changes and on-demand or automatic restore
+* Server driven import/export of the whole DB or some lists over HTTPS (`pushImport` / `pushExport`, `QuarkEspHttpClient.h`)
 * Crash-safe rewrites and imports: a power loss never leaves a list half written
 * Heap headroom and memory planning checks: per-record and per-group heap headroom checks keep scans and aggregates from exhausting memory, while `importList` / `importAll` check free heap before loading data into memory. Limits (`setMaxRecordSize`, `setMaxRecords`, `setMaxListCount`) are under the sketch's control; see the prerequisites section at the top of [API.md](/API.md)
 
@@ -49,6 +50,14 @@ the cloud copy on demand or automatically after a flash wipe. Works with
 (`QuarkMqttTransport.h`) or any client behind the `QuarkTransport`
 interface (`QuarkTransport.h`). See [Cloud Backup over MQTT](/API.md#cloud-backup-over-mqtt) and
 [examples/cloud-sync](examples/cloud-sync).
+
+### Cloud import/export over HTTPS
+The server can send `pushImport` (download an archive from a URL in Range
+chunks and import it) or `pushExport` (export and upload it in
+Content-Range chunks) over MQTT, for the whole DB or a list subset, with
+HTTP Basic credentials. The device reports `init`, `progress`, then `done`
+or `error`. See [Cloud Import/Export Tasks](/API.md#cloud-importexport-tasks)
+and [examples/cloud-import-export](examples/cloud-import-export).
 
 
 ## Compatible Hardware
@@ -83,6 +92,7 @@ See [examples](examples) folder:
 * `compact-api`: compact lists (`createList(name, true)`)
 * `export-data`, `import-data`: exporting and importing lists and archives
 * `cloud-sync`: cloud backup over MQTT
+* `cloud-import-export`: server driven import/export over HTTPS (`pushImport` / `pushExport`)
 * `aggregate-data`: MAX, MIN, SUM, AVG and COUNT through the API
 * `aggregate-data-groupby`: the same aggregates grouped by an element
 * `timestamp-series-write`, `timestamp-series-read`, `timestamp-series-commandline`: timestamp series lists (`createTimedList(name)`): write and read APIs, and the same over the prompt
@@ -91,7 +101,7 @@ See [examples](examples) folder:
 ## Tests
 
 Host unit tests (no board needed) live in [test](test); `./run_tests.sh`
-runs everything and `./run_tests.sh --cloud` runs the cloud backup tests. See
+runs everything and `./run_tests.sh --cloud` runs the cloud backup and cloud task tests. See
 [test/README.md](test/README.md).
 
 | Example | Shows |

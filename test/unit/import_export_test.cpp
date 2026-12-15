@@ -762,3 +762,154 @@ TEST_F(ImportExportCommandLineTest, ListsNamedLikeTheNewCommandsStillWork) {
   EXPECT_TRUE(has(cli("QUARKDB>db.exportAll.count()"), "Total Count -> 1"));
   EXPECT_TRUE(has(cli("QUARKDB>db.exportList(\"exportAll\", \"e.bin\", true)"), "Successfully exported 1 records ->exportAll"));
 }
+
+// ------------------------------------------ exportLists / importLists ----
+// Archive of only some lists, and import of only some lists of an archive
+// (used by the cloud "pushExport"/"pushImport" tasks with a "lists" array).
+// The processors are driven directly; they share the mocked SPIFFS with db.
+
+class ArchiveSubsetTest : public ImportExportTest {
+ protected:
+  void SetUp() override {
+    ImportExportTest::SetUp();
+    seedPeople("p1");
+    seedCompactPeople("p2");
+    ASSERT_TRUE(db.createTimedList("ts"));
+    ASSERT_TRUE(add("ts", R"({"_ts":1000,"v":1})"));
+    ASSERT_TRUE(add("ts", R"({"_ts":2000,"v":2})"));
+  }
+  // Names in an archive's table of contents
+  static std::vector<std::string> tableNames(const std::string& archive) {
+    std::vector<std::string> out;
+    size_t count = static_cast<unsigned char>(archive[6]) | (static_cast<unsigned char>(archive[7]) << 8);
+    for (size_t i = 0; i < count; i++) {
+      size_t at = 8 + i * 26;
+      out.push_back(archive.substr(at + 1, static_cast<unsigned char>(archive[at])));
+    }
+    return out;
+  }
+  DBReadProcessor reader{QUARKDB_SPIFFS_FILE_TYPE};
+  DBWriteProcessor writer{QUARKDB_SPIFFS_FILE_TYPE};
+};
+
+TEST_F(ArchiveSubsetTest, ExportListsWritesOnlyTheNamedListsInTheGivenOrder) {
+  EXPECT_EQ(reader.exportLists("/part.dm", {"ts", "p1"}), 2);
+  EXPECT_EQ(tableNames(SPIFFS.readRaw("/part.dm")), (std::vector<std::string>{"ts", "p1"}));
+  // Readable by a full import
+  ASSERT_TRUE(db.removeAllLists());
+  EXPECT_TRUE(db.importAll("/part.dm"));
+  EXPECT_EQ(findNames("p1", "{}"), everyone);
+  EXPECT_TRUE(db.isTimestampList("ts"));
+  EXPECT_EQ(db.getRecordCount("p2"), -1);
+}
+
+TEST_F(ArchiveSubsetTest, ExportListsMatchesExportAllForEveryList) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  std::vector<std::string> order = tableNames(SPIFFS.readRaw("/all.dm"));
+  std::vector<String> names(order.begin(), order.end());
+  EXPECT_EQ(reader.exportLists("/same.dm", names), 3);
+  EXPECT_EQ(SPIFFS.readRaw("/same.dm"), SPIFFS.readRaw("/all.dm"));
+}
+
+TEST_F(ArchiveSubsetTest, ExportListsRejectsMissingDuplicateAndInvalidNames) {
+  EXPECT_EQ(reader.exportLists("/x.dm", {"p1", "ghost"}), -1);
+  EXPECT_EQ(reader.exportLists("/x.dm", {"p1", "p1"}), -1);
+  EXPECT_EQ(reader.exportLists("/x.dm", {"bad name"}), -1);
+  EXPECT_EQ(reader.exportLists("/__quarkdb__/x.dm", {"p1"}), -1);
+  EXPECT_FALSE(SPIFFS.exists("/x.dm"));
+}
+
+TEST_F(ArchiveSubsetTest, ImportListsReplacesOnlyTheNamedLists) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  ASSERT_EQ(db.deleteRecords("p1", "{}"), 5);
+  ASSERT_EQ(db.deleteRecords("p2", "{}"), 5);
+  ASSERT_TRUE(db.createList("local"));
+  EXPECT_EQ(writer.importLists("/all.dm", {"p1"}), 1);
+  EXPECT_EQ(findNames("p1", "{}"), everyone);
+  EXPECT_EQ(db.getRecordCount("p2"), 0) << "p2 is in the archive but not in the subset";
+  EXPECT_EQ(db.getRecordCount("local"), 0) << "lists outside the archive are kept";
+  EXPECT_TRUE(db.isTimestampList("ts"));
+}
+
+TEST_F(ArchiveSubsetTest, ImportListsKeepsTheFormatOfEachList) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  ASSERT_TRUE(db.removeAllLists());
+  EXPECT_EQ(writer.importLists("/all.dm", {"p2", "ts"}), 2);
+  EXPECT_TRUE(isCompactFile(listPath("p2")));
+  EXPECT_TRUE(db.isTimestampList("ts"));
+  JsonDocument r;
+  EXPECT_EQ(db.getRecords("ts", "{}", 1500, QUARKDB_TS_OPEN_END, true, &r), 1);
+  EXPECT_EQ(db.getRecordCount("p1"), -1);
+}
+
+TEST_F(ArchiveSubsetTest, ImportListsRefusesBadSubsetsAndChangesNothing) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  ASSERT_EQ(db.deleteRecords("p1", "{}"), 5);
+  EXPECT_EQ(writer.importLists("/all.dm", {"p1", "nothere"}), -1);
+  EXPECT_EQ(writer.importLists("/all.dm", {"p1", "p1"}), -1);
+  EXPECT_EQ(writer.importLists("/all.dm", {"bad name"}), -1);
+  EXPECT_EQ(writer.importLists("/all.dm", {}), -1);
+  EXPECT_EQ(writer.importLists("/missing.dm", {"p1"}), -1);
+  EXPECT_EQ(db.getRecordCount("p1"), 0);
+  EXPECT_FALSE(SPIFFS.exists(tmpPath("p1").c_str()));
+  EXPECT_FALSE(SPIFFS.exists(newPath("p1").c_str()));
+}
+
+TEST_F(ArchiveSubsetTest, ImportListsChecksTheWholeArchive) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  std::string archive = SPIFFS.readRaw("/all.dm");
+  // Damage the last section (not p1's) and import p1 only
+  archive[archive.size() - 12] ^= 0x5A;
+  SPIFFS.writeRaw("/all.dm", archive);
+  ASSERT_EQ(db.deleteRecords("p1", "{}"), 5);
+  EXPECT_EQ(writer.importLists("/all.dm", {"p1"}), -1);
+  EXPECT_EQ(db.getRecordCount("p1"), 0);
+}
+
+TEST_F(ArchiveSubsetTest, ImportListsCountsOnlyNewListsAgainstTheLimit) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  db.setMaxListCount(3);
+  writer.setMaxListCount(3);
+  // Replacing existing lists never needs room
+  EXPECT_EQ(writer.importLists("/all.dm", {"p1", "p2", "ts"}), 3);
+  ASSERT_TRUE(db.deleteList("p2"));
+  ASSERT_TRUE(db.createList("other"));
+  // p2 would be a fourth list
+  EXPECT_EQ(writer.importLists("/all.dm", {"p2"}), -1);
+  ASSERT_TRUE(db.deleteList("other"));
+  EXPECT_EQ(writer.importLists("/all.dm", {"p2"}), 1);
+}
+
+TEST_F(ArchiveSubsetTest, ImportListsAcceptsAnArchiveLargerThanTheListLimit) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  writer.setMaxListCount(1);
+  ASSERT_TRUE(db.deleteList("p2"));
+  ASSERT_TRUE(db.deleteList("ts"));
+  EXPECT_EQ(writer.importLists("/all.dm", {"p1"}), 1);
+  EXPECT_EQ(writer.importAll("/all.dm"), -1) << "a full import still has to fit";
+}
+
+TEST_F(ArchiveSubsetTest, ImportListsPowerLossWhileInstallingRollsForward) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  ASSERT_EQ(db.deleteRecords("p1", "{}"), 5);
+  ASSERT_EQ(db.deleteRecords("p2", "{}"), 5);
+  SPIFFS.powerLossOnRemove(/*partial=*/true);
+  EXPECT_EQ(writer.importLists("/all.dm", {"p1", "p2"}), -1);
+  SPIFFS.powerOn();
+  ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+  EXPECT_EQ(findNames("p1", "{}"), everyone);
+  EXPECT_EQ(findNames("p2", "{}"), everyone);
+  EXPECT_FALSE(SPIFFS.exists(newPath("p1").c_str()));
+  EXPECT_FALSE(SPIFFS.exists(newPath("p2").c_str()));
+}
+
+TEST_F(ArchiveSubsetTest, ImportListsPowerLossWhileStagingKeepsLists) {
+  ASSERT_TRUE(db.exportAll("/all.dm"));
+  ASSERT_EQ(db.deleteRecords("p1", "{}"), 5);
+  SPIFFS.powerLossAfterOpen("w");
+  EXPECT_EQ(writer.importLists("/all.dm", {"p1"}), -1);
+  SPIFFS.powerOn();
+  ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+  EXPECT_EQ(db.getRecordCount("p1"), 0);
+  EXPECT_FALSE(SPIFFS.exists(tmpPath("p1").c_str()));
+}

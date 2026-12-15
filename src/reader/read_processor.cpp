@@ -538,16 +538,50 @@ bool DBReadProcessor::writeArchiveTrailer(File* out, DBHashPrint* hashed, uint32
 // Exports every list into one archive file.
 // Returns the number of lists exported, or -1 on error.
 int DBReadProcessor::exportAll(String filePath) {
+  std::vector<String> names;
+  if (!dbUtils->listNames(&names)) {
+    return -1;
+  }
+  return exportArchive(filePath, &names);
+}
+
+// Exports the named lists, in the given order, into one archive file of the
+// same format as exportAll(). Every list must exist and appear once.
+// Returns the number of lists exported, or -1 on error.
+int DBReadProcessor::exportLists(String filePath, const std::vector<String>& listNames) {
+  std::vector<String> names;
+  for (size_t i = 0; i < listNames.size(); i++) {
+    String listName = listNames[i];
+    listName.trim();
+    if (!dbUtils->validateListName(listName.c_str())) {
+      Serial.println("ERROR:List Name Invalid ->" + listName);
+      return -1;
+    }
+    for (size_t j = 0; j < names.size(); j++) {
+      if (names[j] == listName) {
+        Serial.println("ERROR:List named twice ->" + listName);
+        return -1;
+      }
+    }
+    dbUtils->recoverList(listName);
+    if (!SPIFFS.exists(dbUtils->getListFileName(listName))) {
+      Serial.println("ERROR:List does not exist ->" + listName);
+      return -1;
+    }
+    names.push_back(listName);
+  }
+  return exportArchive(filePath, &names);
+}
+
+// Writes the archive of the given lists (see utils/format_utils.h).
+// Returns the number of lists exported, or -1 on error.
+int DBReadProcessor::exportArchive(String filePath, std::vector<String>* names) {
   String path = dbUtils->normalizeFilePath(filePath);
   if (path == "" || dbUtils->isDBPath(path)) {
     Serial.println("ERROR:Invalid export path ->" + filePath);
     return -1;
   }
-  std::vector<String> names;
-  if (!dbUtils->listNames(&names)) {
-    return -1;
-  }
-  if ((int)names.size() > maxListCount) {
+  if ((int)names->size() > maxListCount) {
     Serial.println("ERROR:Too many lists to export, at most " + String(maxListCount) + " (see setMaxListCount)");
     return -1;
   }
@@ -560,8 +594,8 @@ int DBReadProcessor::exportAll(String filePath) {
   std::vector<uint32_t> recordCounts;
   uint32_t totalRecords = 0;
   bool writeOk = out.write(QUARKDB_ARCHIVE_MAGIC, QUARKDB_MAGIC_LEN) == QUARKDB_MAGIC_LEN
-                 && writeArchiveTable(&hashed, &names, &recordCounts, &totalRecords)
-                 && writeArchiveSections(&hashed, &names, &recordCounts)
+                 && writeArchiveTable(&hashed, names, &recordCounts, &totalRecords)
+                 && writeArchiveSections(&hashed, names, &recordCounts)
                  && writeArchiveTrailer(&out, &hashed, totalRecords);
   out.close();
   if (!writeOk) {
@@ -569,7 +603,7 @@ int DBReadProcessor::exportAll(String filePath) {
     SPIFFS.remove(path);
     return -1;
   }
-  return (int)names.size();
+  return (int)names->size();
 }
 
 // Names of all lists for the CLI; compact lists are marked

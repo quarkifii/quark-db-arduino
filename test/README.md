@@ -59,6 +59,7 @@ To use a different image or volume name, set `QUARKDB_TEST_IMAGE` or
 | `mocks/SPIFFS.h`, `mocks/SPI.h` | Thin shims so the ESP32 includes compile |
 | `mocks/WString.h`, `mocks/Print.h`, `mocks/Stream.h` | Forward to `Arduino.h` for third-party headers that include the core headers directly |
 | `mocks/PubSubClient.h` | In-memory double of [PubSubClient](https://github.com/knolleary/pubsubclient) 2.8 with the same public API: records publishes, enforces the real buffer-size rule, tracks subscriptions and connection state, and delivers injected messages to the callback |
+| `mocks/MockHttpClient.h` | In-memory HTTP server behind the library's `QuarkHttpClient` interface (what `QuarkEspHttpClient` does on a device): serves files with `Range` (206 + `Content-Range`, 416 past the end, 404 unknown), Basic auth (401), assembles `Content-Range` POST chunks, records every request, and injects faults (failing statuses, ignored `Range`, missing length/total, wrong total, shifted range, dropped connection) |
 | `mocks/Client.h`, `mocks/WiFiClient.h` | Inert `Client`/`WiFiClient` so `PubSubClient mqtt(wifiClient)` compiles |
 | `mocks/mock_globals.cpp` | The single `Serial`, `SPIFFS` and `ESP` instances, plus `ESP.random()` / `esp_random()` for list instance ids |
 
@@ -101,6 +102,14 @@ mqtt.subscriptions(); mqtt.isSubscribed(topic);
 mqtt.failNextPublishes(n); mqtt.failSubscribe(true);   // fault injection
 mqtt.deliver(topic, payload);         // hand a cloud message to the callback now
 mqtt.queueIncoming(topic, payload);   // ... or on the next mqtt.loop()
+
+http.serve(url, bytes);               // MockHttpClient: a file the device can download
+http.requireAuth(user, pass);         // 401 unless Basic credentials match
+http.failNext(n, status);             // next n requests answer status (negative = connection error)
+http.ignoreRange(); http.omitLength(); http.hideTotal(); http.lieAboutTotal(n);
+http.shiftRange(); http.dropAfter(bytes); http.setUploadStatus(status);
+http.requests(); http.requestCount("GET");   // what the device asked for
+http.uploaded(url); http.uploadTotal(url);    // the file assembled from POST chunks
 ```
 
 Library layout touched by these tests: `src/utils/format_utils.h` (on-disk
@@ -150,7 +159,7 @@ read would return `-1`.
 | `unit/quarkdb_crud_test.cpp` | Public API: init, create/delete list, add, count, find (all operators, dot paths, `$eleMatch`, limits), update, delete, FS failure paths, and an end-to-end flow |
 | `unit/compact_list_test.cpp` | Compact lists (`createList(name, true)`): header and frame bytes, every CRUD operation, JSON and compact lists side by side, old header-less files, corrupt and torn frames, power loss, and `db.create(name, true)` / `show lists` on the CLI |
 | `unit/timestamp_list_test.cpp` | Timestamp lists: `createTimedList(name)` and the marker file, `_ts` validation (every invalid format, 0 and 2^53-1 boundaries), sorted storage with `_ts` first, replacement on equal `_ts`, ordered reads, exclusive time ranges (ascending/descending, limits, empty/reversed/open intervals, >255 records), the three update modes (keep `_ts`, move single match, refuse several matches), refusal of `_ts`-only records on add/batch/update and of `_ts`-only stored lines, the cached state in the marker (content after each operation, appends reading at most one byte, rebuild after torn/edited files and empty/corrupt/old-version markers), max records on single/batch adds (replacements vs new records, lowered limits, zero), batch `addRecords()`, a randomised model check of the sorted-unique-bounded invariant, and a logging scenario |
-| `unit/import_export_test.cpp` | `exportList`/`importList` in both formats, `exportAll`/`importAll` archives (table of contents, checksum, truncation, corruption, the `__QUARKDB_MAX_EXPORT_LISTS__` limit, stale rewrite files, rollback on full flash / failed rename / power loss), `removeAllLists`, and the matching CLI commands |
+| `unit/import_export_test.cpp` | `exportList`/`importList` in both formats, `exportAll`/`importAll` archives (table of contents, checksum, truncation, corruption, the `__QUARKDB_MAX_EXPORT_LISTS__` limit, stale rewrite files, rollback on full flash / failed rename / power loss), subset archives with `exportLists`/`importLists` (order, missing/duplicate names, whole-archive checksum, list limit counting new lists only, power loss), `removeAllLists`, and the matching CLI commands |
 | `unit/memory_planning_test.cpp` | Memory planning: streaming operations handle 100 KB+ lists with a small (mocked) heap; `importList` loads the whole file and is refused up front (nothing staged) when it does not fit; `importAll` loads one list section at a time, planning for the largest section only, with contiguous byte ranges in the table; fragmented heap; empty files; 60 KB records; records above a lowered max record size are skipped but never dropped; CLI `set max_record_size` |
 | `unit/list_limit_test.cpp` | `setMaxListCount` / `set max_list_count=`: default, clamping to `__QUARKDB_MAX_EXPORT_LISTS__`, enforcement on `createList`, `createTimedList`, `importList`, `importAll` and `exportAll` |
 | `unit/quarkdb_aggregate_test.cpp` | Public API: `getAggregate()` (value and `double*` forms) and `getAggregateByGroup()`: every type, selectors, json paths (`a.b`, `a[0]`, `a.0`), skipped records (missing, null, non-numeric, non-scalar group key), empty/no-match lists, two decimal rounding and single precision noise, large values, group ordering and value types, every error path |
@@ -164,6 +173,9 @@ read would return `-1`.
 | `unit/load_limits_test.cpp` | Load and resource limits: 2 KB documents and 300 records of max size, the heap headroom check (`DBMemoryUtils::hasHeapRoom()`) refusing large records, fragmented heaps and aggregate groups on every scanning operation, recovery once heap is back, and the 64 character json path limit in the API and CLI |
 | `unit/mock_fs_test.cpp` | Checks that the mock filesystem behaves correctly |
 | `unit/power_loss_test.cpp` | Crash safety: power cut while writing `.tmp`, before or during the remove of `.jsonl` (including a half-erased file), during recovery, and mid-append, plus recovery on every operation; the same for timestamp list inserts/updates, for the marker file during create/delete, and for the cached state around an append and a rewrite install |
+| `unit/cloud_list_types_test.cpp` | Cloud backup of every list form. For JSON, compact and timestamp lists alike (`CloudListTypesSync`, one run per form): every write path (API add, batch, update, delete and the CLI) logged with consecutive seqs offline, pushed right away online, replayed in order after a reconnect, a rolled over oplog covered by a complete snapshot, a cloud range request replayed from the oplog, and a deleted list sent as a `drop`. Also: oplog entries of timestamp lists (out of order adds, replacements, both update modes, batches, refused and skipped records not logged), offline replay, the `"ts":true` flag on timestamp list messages only, timestamp snapshots sorted with `_ts` first, compact snapshots carrying every record as JSON and chunked like plain ones, no snapshot commit when the heap runs out, a flash wipe + automatic restore round trip byte for byte for JSON, compact and timestamp lists, restore keeping the local form (compact stays compact, `_ts` first), refusal of timestamp snapshots that are unsorted (also across chunks), duplicate, missing/invalid `_ts` or `_ts`-only, max records on restore, stale timestamp state after restore, power loss while installing, and an imported timestamp list sent as a flagged snapshot |
+| `unit/cloud_http_mock_test.cpp` | Checks that the HTTP client mock honours the `QuarkHttpClient` contract (Range replies, totals, 404/416, auth, fault injection, short writes to a full flash, chunk assembly) |
+| `unit/cloud_task_test.cpp` | Cloud tasks `pushImport` / `pushExport`: stage sequence (init, progress, done or terminal error), full and subset import/export byte for byte, chunking, retries, dropped connections resumed, servers without Range, size/space/storage limits, archive corruption inside and outside the subset, busy, bad requests, URL prefix and https rules, no HTTP client, timeout, pause while offline, one HTTP request per `processCloudTask()`, credentials never published or logged, and the snapshot of an imported synced list |
 | `unit/cloud_mqtt_mock_test.cpp` | Checks that the PubSubClient mock behaves like the real client where the library depends on it |
 | `unit/cloud_transport_test.cpp` | `QuarkMqttTransport` over the mock, payload limit from the client buffer, MQTT topic filter matching |
 | `unit/cloud_oplog_test.cpp` | Per list sync enable/disable, oplog entries for every write path (API and CLI), sequence numbers, persistence across reboots and power loss, rollover at `maxOplogBytes`, tombstones of deleted lists |
@@ -173,7 +185,7 @@ read would return `-1`.
 
 `./run_tests.sh --cloud` runs only the suites named `Cloud*`
 (`CloudMqttMockTest`, `CloudTransportTest`, `CloudTopicMatch`,
-`CloudOplogTest`, `CloudSyncTest`), on both platforms, with the same
+`CloudOplogTest`, `CloudSyncTest`, `CloudListTypesTest`, `CloudListTypesRoundTrip`, `CloudListTypesSync`, `CloudHttpMockTest`, `CloudTaskTest`), on both platforms, with the same
 sanitizers. It is the same binary as the full run with
 `--gtest_filter=Cloud*` applied, so an explicit `--gtest_filter` takes
 precedence. The plain `./run_tests.sh` includes them.

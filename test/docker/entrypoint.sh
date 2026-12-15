@@ -8,7 +8,7 @@
 #
 #   --cloud   run only the cloud backup tests (every suite named Cloud*:
 #             CloudMqttMock, CloudTransport, CloudTopicMatch, CloudOplog,
-#             CloudSync); any other argument is passed to gtest as is
+#             CloudSync, CloudListTypes, CloudHttpMock, CloudTask); any other argument is passed to gtest as is
 set -euo pipefail
 
 CLOUD_ONLY=0

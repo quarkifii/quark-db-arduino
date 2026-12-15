@@ -70,6 +70,12 @@ enum QuarkSyncState : uint8_t {
   QUARK_SYNC_RESTORING = 3  // waiting for snapshot chunks from the cloud
 };
 
+// Storage form of a synced list: decides how a snapshot is read and how a
+// restored one is written (records, sorted by "_ts", or compact frames)
+#define QUARKDB_SYNC_FORMAT_JSON 0
+#define QUARKDB_SYNC_FORMAT_COMPACT 1
+#define QUARKDB_SYNC_FORMAT_TIMESTAMP 2
+
 struct SyncListState {
   // persisted in "<list>.sync"
   String name;
@@ -95,6 +101,8 @@ struct SyncListState {
   long restoreChunk; // next expected chunk index while restoring
   String restoreInst;
   long restoreSeq;
+  uint8_t restoreFormat;         // QUARKDB_SYNC_FORMAT_* of the local list, fixed at chunk 0
+  long long restoreLastTs;       // timestamp lists: "_ts" of the last staged record
   bool used;
 };
 

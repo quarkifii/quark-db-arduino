@@ -83,6 +83,7 @@ class String {
   String& operator+=(char c) { concat(c); return *this; }
 
   char operator[](unsigned int i) const { return i < s_.size() ? s_[i] : 0; }
+  void setCharAt(unsigned int i, char c) { if (i < s_.size()) s_[i] = c; }
   char charAt(unsigned int i) const { return (*this)[i]; }
 
   bool equals(const String& o) const { return s_ == o.s_; }
