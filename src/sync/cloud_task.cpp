@@ -98,6 +98,10 @@ bool DBCloudTask::busy() {
   return step != IDLE;
 }
 
+bool DBCloudTask::isEnabled() const {
+  return http != NULL;
+}
+
 const char* DBCloudTask::taskName(bool importTask) {
   return importTask ? "pushImport" : "pushExport";
 }
@@ -180,10 +184,6 @@ bool DBCloudTask::parseRequest(JsonObject msg, String* error) {
   bool plain = url.startsWith("http://");
   if (!https && !(plain && config.allowHttp)) {
     Serial.println("ERROR: Cloud task URL must be https");
-    return false;
-  }
-  if (config.taskUrlPrefix.length() > 0 && !url.startsWith(config.taskUrlPrefix)) {
-    Serial.println("ERROR: Cloud task URL not allowed");
     return false;
   }
   for (int i = 0; i < 2; i++) {

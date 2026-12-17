@@ -56,7 +56,6 @@ enum QuarkRestoreMode : int8_t {
 struct QuarkSyncConfig {
   String publishTopic;     // device -> cloud (ops, snapshots, queries)
   String subscribeTopic;   // cloud -> device (status, acks, snapshots); may use MQTT wildcards
-  String deviceId;         // optional, added to every message as "dev"
   size_t maxOplogBytes = __QUARKDB_DEFAULT_MAX_OPLOG_BYTES__;
   size_t maxPayloadBytes = __QUARKDB_DEFAULT_MAX_PAYLOAD_BYTES__;
   bool restoreOnMismatch = false;  // default for lists using QUARK_RESTORE_INHERIT
@@ -81,8 +80,6 @@ struct QuarkSyncConfig {
   int taskRetries = 3;
   // A task still running after this long fails with "timeout"
   unsigned long taskTimeoutMs = 600000;
-  // When not empty, only task URLs starting with this text are accepted
-  String taskUrlPrefix;
   // Accept plain "http://" task URLs (https only by default)
   bool allowHttp = false;
 };

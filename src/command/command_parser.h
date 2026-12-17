@@ -65,6 +65,7 @@ class CommandParser {
     void setMaxListCount(int maxListCount);
     int getMaxRecords() const;
     int getMaxRecordSize() const;
+    int getMaxListCount() const;
 };
 
 #endif

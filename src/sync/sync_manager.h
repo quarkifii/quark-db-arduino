@@ -24,9 +24,9 @@
 // snapshot of each synced list and applies the deltas the device publishes.
 //
 // Every message is a JSON object on a single topic pair and carries "type",
-// "list" and "inst" (the list instance id), plus "dev" when a device id is
-// configured. Every message the device publishes also carries a unique
-// numeric message id "mid"; the cloud correlates its answers to it.
+// "list" and "inst" (the list instance id). Every message the device
+// publishes also carries a unique numeric message id "mid"; the cloud
+// correlates its answers to it.
 //
 // Every list form is synced the same way. Plain JSON and compact lists look
 // the same to the cloud (documents as JSON); messages about a timestamp list
@@ -129,6 +129,7 @@ class DBSyncManager : public DBWriteListener {
     unsigned long nextMid;
     int maxRecords;
     int maxRecordSize;
+    int maxListCount;
     unsigned long lastReportAt;
     unsigned long newMid();
     bool transportConnected();
@@ -161,7 +162,7 @@ class DBSyncManager : public DBWriteListener {
     ~DBSyncManager();
     void init(DBOplog* oplog, DBReadProcessor* readProcessor = NULL, DBCacheManager* cacheManager = NULL,
               DBWriteProcessor* writeProcessor = NULL);
-    void setCoreConfig(int maxRecords, int maxRecordSize);
+    void setCoreConfig(int maxRecords, int maxRecordSize, int maxListCount = __QUARKDB_MAX_LIST_COUNT__);
     bool enableSync(QuarkTransport* transport, const QuarkSyncConfig& config);
     void disableSync();
     bool isSyncEnabled();
@@ -179,7 +180,7 @@ class DBSyncManager : public DBWriteListener {
     bool processCloudTask();
     bool getCloudTaskInfo(JsonDocument* info);
     void removeCloudTaskLeftovers();
-    // Publishes {"__quarkdb__msg__":true,"type":"task","dev":..,"mid":..} plus
+    // Publishes {"__quarkdb__msg__":true,"type":"task","mid":..} plus
     // the given fields, whether or not list sync is enabled
     bool publishTask(JsonDocument& fields);
     bool cloudConnected();

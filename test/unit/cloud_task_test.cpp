@@ -531,18 +531,6 @@ TEST_F(CloudTaskTest, PlainHttpNeedsAllowHttp) {
   expectLifecycle("t1", "done");
 }
 
-TEST_F(CloudTaskTest, UrlPrefixRestrictsWhereTasksMayGo) {
-  config.taskUrlPrefix = "https://files.example.com/";
-  ASSERT_TRUE(enableSync());
-  seedLists();
-  serveArchive();
-  ASSERT_TRUE(pushExport("t1", "", "https://evil.example.net/upload"));
-  EXPECT_EQ(lastError("t1"), "badRequest");
-  ASSERT_TRUE(pushImport("t2"));
-  runTask();
-  expectLifecycle("t2", "done");
-}
-
 TEST_F(CloudTaskTest, NoHttpClientMeansNotSupported) {
   ASSERT_TRUE(db.enableCloudTasks(nullptr) == false);
   ASSERT_TRUE(pushImport("t1"));
@@ -627,22 +615,13 @@ TEST_F(CloudTaskTest, TaskInfoFollowsTheTask) {
   EXPECT_EQ(running["bytes"], 64);
 }
 
-TEST_F(CloudTaskTest, TasksWorkWithSyncDisabledAndCarryTheDeviceId) {
-  config.deviceId = "esp-1";
+TEST_F(CloudTaskTest, TasksWorkWithSyncDisabled) {
   ASSERT_TRUE(enableSync());
   db.disableSync();
   seedLists();
   ASSERT_TRUE(pushExport("t2"));
   runTask();
   expectLifecycle("t2", "done");
-  EXPECT_EQ(last("t2")["dev"], "esp-1");
-}
-
-TEST_F(CloudTaskTest, TaskForAnotherDeviceIsIgnored) {
-  config.deviceId = "esp-1";
-  ASSERT_TRUE(enableSync());
-  EXPECT_FALSE(cloudSends(task("pushExport", "t2", kUploadUrl, ",\"dev\":\"esp-2\"")));
-  EXPECT_TRUE(taskMessages().empty());
 }
 
 TEST_F(CloudTaskTest, LeftoverStagingFileIsRemovedByInit) {

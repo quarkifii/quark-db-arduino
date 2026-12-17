@@ -92,7 +92,7 @@ TEST_F(ListLimitTest, CliSetMaxListCount) {
   EXPECT_TRUE(has(cli("QUARKDB>set max_list_count=0"), "Successfully set to 1"));
   EXPECT_TRUE(has(cli("QUARKDB>set max_list_count=999999"), "Successfully set to " + std::to_string(__QUARKDB_MAX_EXPORT_LISTS__)));
   EXPECT_TRUE(has(cli("QUARKDB>db.create(\"c\")"), "Successfully created ->c"));
-  EXPECT_EQ(db.getMaxListCount(), __QUARKDB_MAX_LIST_COUNT__);  // the CLI setting lives in the parser and processors
+  EXPECT_EQ(db.getMaxListCount(), __QUARKDB_MAX_EXPORT_LISTS__);
 }
 
 TEST_F(ListLimitTest, ImportListCreatingANewListStopsAtTheLimitButReplacingDoesNot) {

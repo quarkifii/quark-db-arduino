@@ -82,6 +82,7 @@ DBSyncManager::DBSyncManager() {
   nextMid = 0;
   maxRecords = __QUARKDB_MAX_RECORDS__;
   maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
+  maxListCount = __QUARKDB_MAX_LIST_COUNT__;
   lastReportAt = millis();
 }
 
@@ -111,9 +112,10 @@ void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor, DBCache
   cloudTask.init(this, readProcessor, writeProcessor);
 }
 
-void DBSyncManager::setCoreConfig(int maxRecords, int maxRecordSize) {
+void DBSyncManager::setCoreConfig(int maxRecords, int maxRecordSize, int maxListCount) {
   this->maxRecords = maxRecords;
   this->maxRecordSize = maxRecordSize;
+  this->maxListCount = maxListCount;
 }
 
 bool DBSyncManager::enableSync(QuarkTransport* transport, const QuarkSyncConfig& config) {
@@ -193,9 +195,6 @@ bool DBSyncManager::publish(const String& payload) {
 // Start of every message; the caller adds its fields and the closing brace
 String DBSyncManager::header(const char* type, const String& listName, const String& inst, unsigned long mid) {
   String head = "{\"__quarkdb__msg__\":true,\"type\":\"" + String(type) + "\",\"list\":\"" + listName + "\"";
-  if (config.deviceId.length() > 0) {
-    head += ",\"dev\":\"" + jsonEscape(config.deviceId) + "\"";
-  }
   head += ",\"inst\":\"" + inst + "\",\"mid\":" + String(mid);
   // Ops on a timestamp list follow its rules (see "Messages" in API.md):
   // the cloud has to know which list is one
@@ -617,9 +616,6 @@ int DBSyncManager::syncCloud() {
 
 String DBSyncManager::statusHeader(long chunk, unsigned long mid) {
   String head = "{\"__quarkdb__msg__\":true,\"type\":\"dbStatus\"";
-  if (config.deviceId.length() > 0) {
-    head += ",\"dev\":\"" + jsonEscape(config.deviceId) + "\"";
-  }
   head += ",\"mid\":" + String(mid) + ",\"i\":" + String(chunk);
   return head;
 }
@@ -643,9 +639,16 @@ String DBSyncManager::statusMetaJson() {
          ",\"maxInboundBytes\":" + String((unsigned long)config.maxInboundBytes) +
          ",\"maxRestoreBytes\":" + String((unsigned long)config.maxRestoreBytes) +
          ",\"restoreTimeoutMs\":" + String(config.restoreTimeoutMs) +
-         ",\"minCloudRequestIntervalMs\":" + String(config.minCloudRequestIntervalMs) + "}";
+         ",\"minCloudRequestIntervalMs\":" + String(config.minCloudRequestIntervalMs) +
+         ",\"cloudTasksEnabled\":" + String(cloudTask.isEnabled() ? "true" : "false") +
+         ",\"taskChunkBytes\":" + String((unsigned long)config.taskChunkBytes) + "}";
+  int maxCachedList = cacheManager != NULL ? cacheManager->getMaxCachedLists() : __QUARKDB_MAX_CACHED_LISTS__;
+  int maxCacheRecordsSize = cacheManager != NULL ? cacheManager->getMaxCacheRecordsSize() : __QUARKDB_MAX_CACHE_RECORDS_SIZE__;
   out += ",\"coreConfig\":{\"maxRecord\":" + String(maxRecords) +
          ",\"maxRecordSize\":" + String(maxRecordSize) +
+         ",\"maxListCount\":" + String(maxListCount) +
+         ",\"maxCachedList\":" + String(maxCachedList) +
+         ",\"maxCacheRecordsSize\":" + String(maxCacheRecordsSize) +
          ",\"filterSize\":" + String(__QUARKDB_FILTER_SIZE__) +
          ",\"updateCmdSize\":" + String(__QUARKDB_UPDATE_CMD_SIZE__) + "}";
   return out;
@@ -655,6 +658,14 @@ String DBSyncManager::listStatusJson(const String& listName) {
   int recordCount = readProcessor != NULL ? readProcessor->getRecordCount(listName) : 0;
   if (recordCount < 0) {
     recordCount = 0;
+  }
+  const char* listType = "jsonl";
+  if (dbUtils->isCompactList(listName)) {
+    listType = "compact";
+  } else if (dbUtils->isTimestampList(listName)) {
+    listType = "timestamp";
+  } else if (cacheManager != NULL && cacheManager->isEnabled(listName)) {
+    listType = "cached";
   }
   SyncListState* s = oplog != NULL ? oplog->get(listName) : NULL;
   bool listSyncEnabled = (s != NULL && s->inst.length() > 0);
@@ -669,6 +680,7 @@ String DBSyncManager::listStatusJson(const String& listName) {
     pending = oplog->countAfter(listName, s->cloudSeq < 0 ? 0 : s->cloudSeq);
   }
   return "{\"listName\":\"" + jsonEscape(listName) +
+         "\",\"type\":\"" + String(listType) +
          "\",\"recordCount\":" + String(recordCount) +
          ",\"isListSyncEnabled\":" + String(listSyncEnabled ? "true" : "false") +
          ",\"state\":" + String(syncState) +
@@ -798,9 +810,6 @@ bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
     return false;
   }
   String type = msg["type"] | "";
-  if (config.deviceId.length() > 0 && msg["dev"].is<const char*>() && config.deviceId != String(msg["dev"] | "")) {
-    return false;  // addressed to another device
-  }
   if (type == "getReport") {
     return sendStatusReport();
   }
@@ -1177,9 +1186,6 @@ bool DBSyncManager::publishTask(JsonDocument& fields) {
   JsonDocument message;
   message["__quarkdb__msg__"] = true;
   message["type"] = "task";
-  if (config.deviceId.length() > 0) {
-    message["dev"] = config.deviceId;
-  }
   message["mid"] = newMid();
   for (JsonPair field : fields.as<JsonObject>()) {
     message[field.key()] = field.value();

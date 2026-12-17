@@ -95,6 +95,7 @@ class DBCloudTask {
     // One step of the running task. True while a task is running.
     bool process();
     bool busy();
+    bool isEnabled() const;
     // State without credentials: busy, taskId, task, step, bytes, total
     bool getInfo(JsonDocument* info);
   private:

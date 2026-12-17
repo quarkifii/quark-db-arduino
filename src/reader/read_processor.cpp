@@ -622,6 +622,8 @@ String DBReadProcessor::getListNames() {
       lists = lists + " [compact]";
     } else if (dbUtils->isTimestampList(names[i])) {
       lists = lists + " [timestamp]";
+    } else if (cacheManager != NULL && cacheManager->isEnabled(names[i])) {
+      lists = lists + " [cached]";
     }
   }
   return lists;

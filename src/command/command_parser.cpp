@@ -328,3 +328,7 @@ int CommandParser::getMaxRecords() const {
 int CommandParser::getMaxRecordSize() const {
   return this->maxRecordSize;
 }
+
+int CommandParser::getMaxListCount() const {
+  return this->maxListCount;
+}

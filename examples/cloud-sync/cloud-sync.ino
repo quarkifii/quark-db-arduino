@@ -21,8 +21,10 @@
 
 const char* WIFI_SSID = "your-ssid";
 const char* WIFI_PASS = "your-password";
-const char* MQTT_HOST = "broker.example.com";
+const char* MQTT_HOST = "mqtt.qconsole.quarkifi.com";
 const int MQTT_PORT = 1883;
+const char* MQTT_USER = "mqtt_username";
+const char* MQTT_PASS = "mqtt_password";
 const char* DEVICE_ID = "esp-device-1";
 
 QuarkDB quarkDB;
@@ -47,7 +49,7 @@ void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
 }
 
 bool connectMqtt() {
-  if (!mqtt.connect(DEVICE_ID)) {
+  if (!mqtt.connect(DEVICE_ID, MQTT_USER, MQTT_PASS)) {
     return false;
   }
   Serial.println("MQTT connected");
@@ -71,7 +73,6 @@ void setup() {
 
   syncConfig.publishTopic = String("devices/") + DEVICE_ID + "/quarkdb/out";   // device -> cloud
   syncConfig.subscribeTopic = String("devices/") + DEVICE_ID + "/quarkdb/in";  // cloud -> device
-  syncConfig.deviceId = DEVICE_ID;           // optional, added to every message
   syncConfig.maxOplogBytes = 4096;           // offline changes kept per list
   syncConfig.maxPayloadBytes = 1024;         // largest MQTT payload; snapshots are chunked to it
   syncConfig.restoreOnMismatch = false;      // device is master by default

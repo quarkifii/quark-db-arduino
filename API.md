@@ -1549,7 +1549,6 @@ QuarkMqttTransport transport(mqtt);   // QuarkMqttTransport(mqtt, /*retained=*/f
 QuarkSyncConfig syncConfig;
 syncConfig.publishTopic = "devices/esp-1/quarkdb/out";   // device -> cloud
 syncConfig.subscribeTopic = "devices/esp-1/quarkdb/in";  // cloud -> device (MQTT wildcards allowed)
-syncConfig.deviceId = "esp-1";            // optional, added as "dev" to every message
 syncConfig.maxOplogBytes = 4096;          // per list oplog cap on flash (default 4096)
 syncConfig.maxPayloadBytes = 1024;        // largest MQTT payload built (default 1024)
 syncConfig.restoreOnMismatch = false;     // default restore policy (see below)
@@ -1672,8 +1671,7 @@ void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
 
 `handleMessage(const char* topic, String payload)` is available too. Returns
 `true` if the message was on the subscribe topic, well formed, for a synced
-list and handled. Messages for other devices (a `dev` field that differs from
-`deviceId`) are ignored.
+list and handled.
 
 ### Defensive Behaviour
 The device is the only party that starts an exchange. Nothing loops, polls
@@ -1694,8 +1692,8 @@ for. Against a misbehaving cloud:
   refused and the staging file is removed, the local list untouched. A timed out restore is
   not retried (call `restoreFromCloud()` again if wanted);
 * inbound payloads longer than `maxInboundBytes` are dropped before they
-  are parsed; messages for unknown or invalid list names, unknown types, or
-  another `dev` are ignored;
+  are parsed; messages for unknown or invalid list names or unknown types are
+  ignored;
 * the only unsolicited re-send is one `query` per `queryTimeoutMs`, and only
   when a local change has something to sync.
 
@@ -1734,7 +1732,7 @@ Call `reportStatus()` in `loop()`. Once `enableSync(&transport, config)` has att
 
 The cloud can also request an immediate report at any time by sending `{"__quarkdb__msg__":true,"type":"getReport"}` on `subscribeTopic`, which triggers `dbStatus` immediately and resets the 30-second timer.
 
-If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` and `coreConfig`, and `listConfig` is distributed across chunks without document data.
+If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` (`isSyncEnabled`, `maxOplogBytes`, `maxPayloadBytes`, `restoreOnMismatch`, `queryTimeoutMs`, `maxInboundBytes`, `maxRestoreBytes`, `restoreTimeoutMs`, `minCloudRequestIntervalMs`, `cloudTasksEnabled`, `taskChunkBytes`) and `coreConfig` (`maxRecord`, `maxRecordSize`, `maxListCount`, `maxCachedList`, `maxCacheRecordsSize`, `filterSize`, `updateCmdSize`), and `listConfig` (`listName`, `type` in `jsonl`/`compact`/`cached`/`timestamp`, `recordCount`, `isListSyncEnabled`, `state`, `seq`, `cloudSeq`, `pending`) is distributed across chunks without document data.
 
 ### Oplog and Rollover
 * `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1}`
@@ -1757,8 +1755,7 @@ If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbS
 
 ### Messages
 All messages are JSON objects with `"__quarkdb__msg__": true` (added to every
-outbound message by the device), `type`, `list`, `inst` (and `dev` when
-configured). `maxPayloadBytes` applies to every message the device sends.
+outbound message by the device), `type`, `list`, and `inst`. `maxPayloadBytes` applies to every message the device sends.
 
 Every message the device publishes carries a numeric **message id** `mid`
 (unique per message, starting at a random value on each boot). The cloud
@@ -1831,7 +1828,6 @@ QuarkMqttTransport transport(mqtt);   // QuarkMqttTransport(mqtt, /*retained=*/f
 QuarkSyncConfig syncConfig;
 syncConfig.publishTopic = "devices/esp-1/quarkdb/out";   // device -> cloud
 syncConfig.subscribeTopic = "devices/esp-1/quarkdb/in";  // cloud -> device (MQTT wildcards allowed)
-syncConfig.deviceId = "esp-1";            // optional, added as "dev" to every message
 syncConfig.maxOplogBytes = 4096;          // per list oplog cap on flash (default 4096)
 syncConfig.maxPayloadBytes = 1024;        // largest MQTT payload built (default 1024)
 syncConfig.restoreOnMismatch = false;     // default restore policy (see below)
@@ -1846,7 +1842,6 @@ syncConfig.taskChunkBytes = 2048;         // bytes per HTTP request, at least 64
 syncConfig.taskMaxBytes = 262144;         // largest archive pushImport accepts
 syncConfig.taskRetries = 3;               // retries per chunk
 syncConfig.taskTimeoutMs = 600000;        // longest a task may run
-syncConfig.taskUrlPrefix = "";            // when set, task URLs must start with it
 syncConfig.allowHttp = false;             // https:// only
 
 mqtt.setBufferSize(syncConfig.maxPayloadBytes + 64);   // PubSubClient defaults to 256 bytes
@@ -1961,8 +1956,7 @@ void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
 
 `handleMessage(const char* topic, String payload)` is available too. Returns
 `true` if the message was on the subscribe topic, well formed, for a synced
-list and handled. Messages for other devices (a `dev` field that differs from
-`deviceId`) are ignored.
+list and handled.
 
 ### Defensive Behaviour
 The device is the only party that starts an exchange. Nothing loops, polls
@@ -1983,8 +1977,8 @@ for. Against a misbehaving cloud:
   refused and the staging file is removed, the local list untouched. A timed out restore is
   not retried (call `restoreFromCloud()` again if wanted);
 * inbound payloads longer than `maxInboundBytes` are dropped before they
-  are parsed; messages for unknown or invalid list names, unknown types, or
-  another `dev` are ignored;
+  are parsed; messages for unknown or invalid list names or unknown types are
+  ignored;
 * the only unsolicited re-send is one `query` per `queryTimeoutMs`, and only
   when a local change has something to sync.
 
@@ -2038,7 +2032,7 @@ Call `reportStatus()` in `loop()`. Once `enableSync(&transport, config)` has att
 
 The cloud can also request an immediate report at any time by sending `{"__quarkdb__msg__":true,"type":"getReport"}` on `subscribeTopic`, which triggers `dbStatus` immediately and resets the 30-second timer.
 
-If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` and `coreConfig`, and `listConfig` is distributed across chunks without document data.
+If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` (`isSyncEnabled`, `maxOplogBytes`, `maxPayloadBytes`, `restoreOnMismatch`, `queryTimeoutMs`, `maxInboundBytes`, `maxRestoreBytes`, `restoreTimeoutMs`, `minCloudRequestIntervalMs`, `cloudTasksEnabled`, `taskChunkBytes`) and `coreConfig` (`maxRecord`, `maxRecordSize`, `maxListCount`, `maxCachedList`, `maxCacheRecordsSize`, `filterSize`, `updateCmdSize`), and `listConfig` (`listName`, `type` in `jsonl`/`compact`/`cached`/`timestamp`, `recordCount`, `isListSyncEnabled`, `state`, `seq`, `cloudSeq`, `pending`) is distributed across chunks without document data.
 
 ### Oplog and Rollover
 * `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1}`
@@ -2065,8 +2059,7 @@ If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbS
 
 ### Messages
 All messages are JSON objects with `"__quarkdb__msg__": true` (added to every
-outbound message by the device), `type`, `list`, `inst` (and `dev` when
-configured). `list` and `inst` are absent from the database wide messages
+outbound message by the device), `type`, `list`, and `inst`. `list` and `inst` are absent from the database wide messages
 (`dbStatus`, `getReport`, `task`, `pushImport`, `pushExport`).
 `maxPayloadBytes` applies to every message the device sends.
 
@@ -2160,7 +2153,6 @@ Any other HTTP stack can be used by implementing `QuarkHttpClient`
 | `taskMaxBytes` | 262144 | Largest archive `pushImport` accepts |
 | `taskRetries` | 3 | Retries of one chunk before the task fails with `http` |
 | `taskTimeoutMs` | 600000 | Longest a task may run, including time paused while offline |
-| `taskUrlPrefix` | `""` | When set, only URLs starting with it are accepted |
 | `allowHttp` | `false` | Accept `http://` URLs as well as `https://` |
 
 ### Commands (cloud to device)
@@ -2182,7 +2174,6 @@ Any other HTTP stack can be used by implementing `QuarkHttpClient`
     other list, and `pushExport` puts only the named lists in the archive.
   * Every named list must exist: in the archive for an import, or on the
     device for an export.
-* `dev` may name the device, as in the other cloud messages.
 
 **pushImport** downloads `url` to `/qdb_task.bin` with
 `Range: bytes=<from>-<to>` requests:
@@ -2219,7 +2210,7 @@ next command. Only one task runs at a time.
 | `error` | Cause |
 |---------|-------|
 | `busy` | Another task is running. Reported for the new `taskId` only; the running task carries on |
-| `badRequest` | Missing or invalid `taskId`, `url`, credentials or list names; a URL that is not `https://` or does not start with `taskUrlPrefix` |
+| `badRequest` | Missing or invalid `taskId`, `url`, credentials or list names, or a URL that is not `https://` |
 | `notSupported` | No HTTP client attached |
 | `http` | A chunk still failed after `taskRetries`; `http` holds the last status (negative for a connection error) |
 | `size` | The file is larger than `taskMaxBytes`, or its size is unknown or wrong |

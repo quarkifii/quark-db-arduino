@@ -47,7 +47,6 @@ TEST_F(CloudSyncTest, SyncCloudSubscribesAndQueriesEachSyncedList) {
   EXPECT_EQ(q["list"].as<std::string>(), "cfg");
   EXPECT_EQ(q["inst"].as<std::string>(), inst("cfg"));
   EXPECT_EQ(q["seq"].as<long>(), 3);
-  EXPECT_TRUE(q["dev"].isNull());
   EXPECT_EQ(state("cfg"), "queried");
 }
 
@@ -683,21 +682,6 @@ TEST_F(CloudSyncTest, WildcardSubscribeTopic) {
   EXPECT_TRUE(db.handleMessage("devices/esp-1/quarkdb/in", String(statusJson("cfg", inst("cfg"), 2).c_str())));
   EXPECT_FALSE(db.handleMessage("devices/esp-1/other/in", String(statusJson("cfg", inst("cfg"), 2).c_str())));
   EXPECT_EQ(types(), (std::vector<std::string>{"op"}));
-}
-
-TEST_F(CloudSyncTest, DeviceIdIsSentAndFiltered) {
-  config.deviceId = "esp\"1";
-  seedSynced("cfg");
-  connectAndSync();
-  EXPECT_EQ(message(0)["dev"].as<std::string>(), "esp\"1");
-  clearPublished();
-  EXPECT_FALSE(cloudSends(statusJson("cfg", "", 0, ",\"dev\":\"esp-2\"")));
-  EXPECT_EQ(publishedCount(), 0u);
-  EXPECT_TRUE(cloudSends(statusJson("cfg", "", 0, ",\"dev\":\"esp\\\"1\"")));
-  EXPECT_EQ(types(), (std::vector<std::string>{"snapshot"}));
-  db.syncCloud();
-  clearPublished();
-  EXPECT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), 3)));  // no dev field: accepted
 }
 
 // ------------------------------------------------------- snapshot out ----

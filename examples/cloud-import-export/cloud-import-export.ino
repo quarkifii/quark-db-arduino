@@ -29,8 +29,10 @@
 
 const char* WIFI_SSID = "your-ssid";
 const char* WIFI_PASS = "your-password";
-const char* MQTT_HOST = "broker.example.com";
+const char* MQTT_HOST = "mqtt.qconsole.quarkifi.com";
 const int MQTT_PORT = 1883;
+const char* MQTT_USER = "mqtt_username";
+const char* MQTT_PASS = "mqtt_password";
 const char* DEVICE_ID = "esp-device-1";
 
 QuarkDB quarkDB;
@@ -52,7 +54,7 @@ void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
 }
 
 bool connectMqtt() {
-  if (!mqtt.connect(DEVICE_ID)) {
+  if (!mqtt.connect(DEVICE_ID, MQTT_USER, MQTT_PASS)) {
     return false;
   }
   Serial.println("MQTT connected");
@@ -75,13 +77,10 @@ void setup() {
 
   syncConfig.publishTopic = String("devices/") + DEVICE_ID + "/quarkdb/out";
   syncConfig.subscribeTopic = String("devices/") + DEVICE_ID + "/quarkdb/in";
-  syncConfig.deviceId = DEVICE_ID;
   syncConfig.taskChunkBytes = 2048;      // bytes per HTTP request
   syncConfig.taskMaxBytes = 128 * 1024;  // largest archive pushImport accepts
   syncConfig.taskRetries = 3;            // per chunk
   syncConfig.taskTimeoutMs = 10UL * 60UL * 1000UL;
-  // Only accept task URLs on your own server
-  syncConfig.taskUrlPrefix = "https://files.example.com/";
 
   mqtt.setBufferSize(syncConfig.maxPayloadBytes + syncConfig.publishTopic.length() + 16);
   mqtt.setServer(MQTT_HOST, MQTT_PORT);

@@ -41,7 +41,7 @@ QuarkDB::QuarkDB() {
   this->commandParser = nullptr;
   this->cacheManager = nullptr;
   syncManager.init(&oplog);
-  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize, this->maxListCount);
 }
 
 QuarkDB::~QuarkDB() {
@@ -90,7 +90,7 @@ bool QuarkDB::init(byte fileMode) {
   // Sync state is re-read from flash, as after a reboot
   oplog.reset();
   syncManager.init(&oplog, readProcessor, cacheManager, writeProcessor);
-  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize, this->maxListCount);
   syncManager.removeCloudTaskLeftovers();
   writeProcessor->setListener(&syncManager);
   return true;
@@ -102,7 +102,7 @@ void QuarkDB::setMaxRecords(int maxRecords) {
   readProcessor->setMaxRecords(maxRecords);
   writeProcessor->setMaxRecords(maxRecords);
   commandParser->setMaxRecords(maxRecords);
-  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize, this->maxListCount);
 }
 
 // Sets the max record size each record in the list in the DB can handle based on memory of the solution
@@ -111,7 +111,7 @@ void QuarkDB::setMaxRecordSize(int maxRecordSize) {
   readProcessor->setMaxRecordSize(maxRecordSize);
   writeProcessor->setMaxRecordSize(maxRecordSize);
   commandParser->setMaxRecordSize(maxRecordSize);
-  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize, this->maxListCount);
 }
 
 // Sets the max number of lists the DB may hold: createList, createTimedList,
@@ -124,6 +124,7 @@ void QuarkDB::setMaxListCount(int maxListCount) {
   readProcessor->setMaxListCount(this->maxListCount);
   writeProcessor->setMaxListCount(this->maxListCount);
   commandParser->setMaxListCount(this->maxListCount);
+  syncManager.setCoreConfig(this->maxRecords, this->maxRecordSize, this->maxListCount);
 }
 
 // The max number of lists in effect
@@ -253,6 +254,9 @@ void QuarkDB::processSerialCommand() {
         }
         if (commandParser->getMaxRecordSize() != maxRecordSize) {
           setMaxRecordSize(commandParser->getMaxRecordSize());
+        }
+        if (commandParser->getMaxListCount() != maxListCount) {
+          setMaxListCount(commandParser->getMaxListCount());
         }
       }
     } else {

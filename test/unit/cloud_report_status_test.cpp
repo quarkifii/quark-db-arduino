@@ -24,6 +24,8 @@
 // and the cloud-side "getReport" request.
 #include "cloud_test_helpers.h"
 
+#include <MockHttpClient.h>
+
 #include <map>
 #include <string>
 #include <vector>
@@ -104,6 +106,7 @@ TEST_F(CloudReportStatusTest, ReportStatusWorksWithoutAnyListSyncEnabled) {
   JsonArray lists = msg["listConfig"].as<JsonArray>();
   ASSERT_EQ(lists.size(), 1u);
   EXPECT_EQ(lists[0]["listName"].as<std::string>(), "plain");
+  EXPECT_EQ(lists[0]["type"].as<std::string>(), "jsonl");
   EXPECT_EQ(lists[0]["recordCount"].as<int>(), 1);
   EXPECT_FALSE(lists[0]["isListSyncEnabled"].as<bool>());
   EXPECT_EQ(lists[0]["state"].as<int>(), 0);
@@ -180,16 +183,21 @@ TEST_F(CloudReportStatusTest, DbStatusCarriesEnvelopeStorageAndDefaultConfigs) {
   EXPECT_EQ(syncCfg["maxRestoreBytes"].as<size_t>(), 65536u);
   EXPECT_EQ(syncCfg["restoreTimeoutMs"].as<unsigned long>(), 60000u);
   EXPECT_EQ(syncCfg["minCloudRequestIntervalMs"].as<unsigned long>(), 5000u);
+  EXPECT_TRUE(syncCfg["cloudTasksEnabled"].is<bool>());
+  EXPECT_FALSE(syncCfg["cloudTasksEnabled"].as<bool>());
+  EXPECT_EQ(syncCfg["taskChunkBytes"].as<size_t>(), 2048u);
 
   JsonObject coreCfg = msg["coreConfig"].as<JsonObject>();
   EXPECT_EQ(coreCfg["maxRecord"].as<int>(), 300);
   EXPECT_EQ(coreCfg["maxRecordSize"].as<int>(), 500);
+  EXPECT_EQ(coreCfg["maxListCount"].as<int>(), 100);
+  EXPECT_EQ(coreCfg["maxCachedList"].as<int>(), 2);
+  EXPECT_EQ(coreCfg["maxCacheRecordsSize"].as<int>(), 4096);
   EXPECT_EQ(coreCfg["filterSize"].as<int>(), 500);
   EXPECT_EQ(coreCfg["updateCmdSize"].as<int>(), 700);
 }
 
 TEST_F(CloudReportStatusTest, DbStatusReflectsModifiedSyncAndCoreConfigsIncludingCli) {
-  config.deviceId = "dev-99";
   config.maxOplogBytes = 8192;
   config.maxPayloadBytes = 2048;
   config.restoreOnMismatch = true;
@@ -198,16 +206,22 @@ TEST_F(CloudReportStatusTest, DbStatusReflectsModifiedSyncAndCoreConfigsIncludin
   config.maxRestoreBytes = 32768;
   config.restoreTimeoutMs = 45000;
   config.minCloudRequestIntervalMs = 2500;
+  config.taskChunkBytes = 4096;
+  MockHttpClient http;
   ASSERT_TRUE(enableSync());
+  ASSERT_TRUE(db.enableCloudTasks(&http));
   ASSERT_TRUE(mqtt.connect("esp-1"));
 
   db.setMaxRecords(150);
   db.setMaxRecordSize(750);
+  db.setMaxListCount(42);
+  db.setMaxCachedList(3);
+  db.setMaxCacheRecordsSize(8192);
 
   ASSERT_TRUE(cloudSends(getReportJson()));
   ASSERT_EQ(publishedCount(), 1u);
   JsonDocument msg = message(0);
-  EXPECT_EQ(msg["dev"].as<std::string>(), "dev-99");
+  EXPECT_TRUE(msg["dev"].isNull());
 
   JsonObject syncCfg = msg["syncConfig"].as<JsonObject>();
   EXPECT_TRUE(syncCfg["isSyncEnabled"].is<bool>());
@@ -220,17 +234,31 @@ TEST_F(CloudReportStatusTest, DbStatusReflectsModifiedSyncAndCoreConfigsIncludin
   EXPECT_EQ(syncCfg["maxRestoreBytes"].as<size_t>(), 32768u);
   EXPECT_EQ(syncCfg["restoreTimeoutMs"].as<unsigned long>(), 45000u);
   EXPECT_EQ(syncCfg["minCloudRequestIntervalMs"].as<unsigned long>(), 2500u);
+  EXPECT_TRUE(syncCfg["cloudTasksEnabled"].as<bool>());
+  EXPECT_EQ(syncCfg["taskChunkBytes"].as<size_t>(), 4096u);
 
   JsonObject coreCfg = msg["coreConfig"].as<JsonObject>();
   EXPECT_EQ(coreCfg["maxRecord"].as<int>(), 150);
   EXPECT_EQ(coreCfg["maxRecordSize"].as<int>(), 750);
+  EXPECT_EQ(coreCfg["maxListCount"].as<int>(), 42);
+  EXPECT_EQ(coreCfg["maxCachedList"].as<int>(), 3);
+  EXPECT_EQ(coreCfg["maxCacheRecordsSize"].as<int>(), 8192);
 
-  // CLI updates to max_records / max_record_size also propagate to coreConfig
+  // CLI updates to core and cache settings also propagate to coreConfig
   Serial.reset();
   Serial.feed("QUARKDB>set max_records=420\n");
   db.processSerialCommand();
   Serial.reset();
   Serial.feed("QUARKDB>set max_record_size=880\n");
+  db.processSerialCommand();
+  Serial.reset();
+  Serial.feed("QUARKDB>set max_list_count=55\n");
+  db.processSerialCommand();
+  Serial.reset();
+  Serial.feed("QUARKDB>db.setMaxCachedList(4)\n");
+  db.processSerialCommand();
+  Serial.reset();
+  Serial.feed("QUARKDB>db.setMaxCacheRecordsSize(12288)\n");
   db.processSerialCommand();
 
   clearPublished();
@@ -238,6 +266,9 @@ TEST_F(CloudReportStatusTest, DbStatusReflectsModifiedSyncAndCoreConfigsIncludin
   JsonDocument afterCli = message(0);
   EXPECT_EQ(afterCli["coreConfig"]["maxRecord"].as<int>(), 420);
   EXPECT_EQ(afterCli["coreConfig"]["maxRecordSize"].as<int>(), 880);
+  EXPECT_EQ(afterCli["coreConfig"]["maxListCount"].as<int>(), 55);
+  EXPECT_EQ(afterCli["coreConfig"]["maxCachedList"].as<int>(), 4);
+  EXPECT_EQ(afterCli["coreConfig"]["maxCacheRecordsSize"].as<int>(), 12288);
 }
 
 TEST_F(CloudReportStatusTest, ListConfigReportsSyncedAndUnsyncedWithoutDataAndExcludesTombstones) {
@@ -279,6 +310,7 @@ TEST_F(CloudReportStatusTest, ListConfigReportsSyncedAndUnsyncedWithoutDataAndEx
   EXPECT_EQ(byName.count("wiped"), 0u);
   EXPECT_EQ(byName.count("foreign"), 0u);
 
+  EXPECT_EQ(byName["plain"]["type"].as<std::string>(), "jsonl");
   EXPECT_EQ(byName["plain"]["recordCount"].as<int>(), 2);
   EXPECT_FALSE(byName["plain"]["isListSyncEnabled"].as<bool>());
   EXPECT_EQ(byName["plain"]["state"].as<int>(), 0);
@@ -305,12 +337,62 @@ TEST_F(CloudReportStatusTest, ListConfigLoadsPersistedSyncStateAfterReboot) {
   JsonDocument msg = message(0);
   EXPECT_EQ(msg["listConfig"].as<JsonArray>().size(), 1u);
   EXPECT_EQ(msg["listConfig"][0]["listName"].as<std::string>(), "cfg");
+  EXPECT_EQ(msg["listConfig"][0]["type"].as<std::string>(), "jsonl");
   EXPECT_EQ(msg["listConfig"][0]["recordCount"].as<int>(), 3);
   EXPECT_TRUE(msg["listConfig"][0]["isListSyncEnabled"].as<bool>());
   EXPECT_EQ(msg["listConfig"][0]["state"].as<int>(), 0);
   EXPECT_EQ(msg["listConfig"][0]["seq"].as<long>(), 3);
   EXPECT_EQ(msg["listConfig"][0]["cloudSeq"].as<long>(), -1);
   EXPECT_EQ(msg["listConfig"][0]["pending"].as<int>(), 3);
+}
+
+TEST_F(CloudReportStatusTest, ListConfigReportsListTypesAcrossPlainCompactCachedAndTimestamp) {
+  ASSERT_TRUE(db.createList("plain"));
+  ASSERT_TRUE(db.createList("cmp", true));
+  ASSERT_TRUE(db.createList("mem"));
+  ASSERT_TRUE(db.enableCachedList("mem"));
+  ASSERT_TRUE(db.createTimedList("ts"));
+
+  // A second cache-enabled list that stays out of RAM due to maxCachedList=1
+  // must still report type="cached" because caching is enabled for it.
+  db.setMaxCachedList(1);
+  ASSERT_TRUE(db.createList("mem2"));
+  ASSERT_TRUE(db.enableCachedList("mem2"));
+  EXPECT_TRUE(db.isCachedListEnabled("mem2"));
+
+  ASSERT_TRUE(enableSync());
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  ASSERT_TRUE(cloudSends(getReportJson()));
+  ASSERT_GE(publishedCount(), 1u);
+
+  std::vector<JsonDocument> chunks;
+  for (size_t i = 0; i < publishedCount(); i++) {
+    chunks.push_back(message(i));
+  }
+  auto byName = collectListConfigs(chunks);
+  ASSERT_EQ(byName.size(), 5u);
+  EXPECT_EQ(byName["plain"]["type"].as<std::string>(), "jsonl");
+  EXPECT_EQ(byName["cmp"]["type"].as<std::string>(), "compact");
+  EXPECT_EQ(byName["mem"]["type"].as<std::string>(), "cached");
+  EXPECT_EQ(byName["mem2"]["type"].as<std::string>(), "cached");
+  EXPECT_EQ(byName["ts"]["type"].as<std::string>(), "timestamp");
+
+  // Persisted list types survive reboot even before any cached list is read
+  reboot();
+  clearPublished();
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  ASSERT_TRUE(cloudSends(getReportJson()));
+  ASSERT_GE(publishedCount(), 1u);
+  chunks.clear();
+  for (size_t i = 0; i < publishedCount(); i++) {
+    chunks.push_back(message(i));
+  }
+  byName = collectListConfigs(chunks);
+  EXPECT_EQ(byName["plain"]["type"].as<std::string>(), "jsonl");
+  EXPECT_EQ(byName["cmp"]["type"].as<std::string>(), "compact");
+  EXPECT_EQ(byName["mem"]["type"].as<std::string>(), "cached");
+  EXPECT_EQ(byName["mem2"]["type"].as<std::string>(), "cached");
+  EXPECT_EQ(byName["ts"]["type"].as<std::string>(), "timestamp");
 }
 
 TEST_F(CloudReportStatusTest, GetReportTriggersImmediatelyBefore30sAndResetsTimer) {
@@ -335,31 +417,29 @@ TEST_F(CloudReportStatusTest, GetReportTriggersImmediatelyBefore30sAndResetsTime
   EXPECT_EQ(publishedCount(), 2u);
 }
 
-TEST_F(CloudReportStatusTest, GetReportRespectsTopicDeviceIdMaxInboundAndConnection) {
-  config.deviceId = "esp-1";
+TEST_F(CloudReportStatusTest, GetReportRespectsTopicMaxInboundAndConnection) {
   config.maxInboundBytes = 128;
   ASSERT_TRUE(enableSync());
   ASSERT_TRUE(mqtt.connect("esp-1"));
 
   EXPECT_FALSE(db.handleMessage("devices/other/quarkdb/in", String(getReportJson().c_str())));
-  EXPECT_FALSE(cloudSends(getReportJson(",\"dev\":\"esp-2\"")));
   EXPECT_FALSE(cloudSends(getReportJson(",\"pad\":\"" + std::string(140, 'x') + "\"")));
   EXPECT_EQ(publishedCount(), 0u);
 
   // Offline getReport returns false and sends nothing
   mqtt.disconnect();
-  EXPECT_FALSE(cloudSends(getReportJson(",\"dev\":\"esp-1\"")));
+  EXPECT_FALSE(cloudSends(getReportJson()));
   EXPECT_EQ(publishedCount(), 0u);
 
-  // Matching dev while online succeeds
+  // Online getReport on subscribeTopic succeeds and emits no "dev"
   ASSERT_TRUE(mqtt.connect("esp-1"));
-  EXPECT_TRUE(cloudSends(getReportJson(",\"dev\":\"esp-1\"")));
+  EXPECT_TRUE(cloudSends(getReportJson()));
   ASSERT_EQ(publishedCount(), 1u);
-  EXPECT_EQ(message(0)["dev"].as<std::string>(), "esp-1");
+  EXPECT_TRUE(message(0)["dev"].isNull());
 }
 
 TEST_F(CloudReportStatusTest, DbStatusIsChunkedWhenExceedingPayloadLimit) {
-  config.maxPayloadBytes = 640;
+  config.maxPayloadBytes = 800;
   ASSERT_TRUE(enableSync());
   for (int i = 0; i < 8; i++) {
     std::string name = "list_" + std::to_string(i);
@@ -378,7 +458,7 @@ TEST_F(CloudReportStatusTest, DbStatusIsChunkedWhenExceedingPayloadLimit) {
   std::vector<JsonDocument> chunks;
   std::vector<unsigned long> mids;
   for (size_t i = 0; i < publishedCount(); i++) {
-    EXPECT_LE(payload(i).size(), 640u) << payload(i);
+    EXPECT_LE(payload(i).size(), 800u) << payload(i);
     JsonDocument doc = message(i);
     EXPECT_TRUE(doc["__quarkdb__msg__"].as<bool>());
     EXPECT_EQ(doc["type"].as<std::string>(), "dbStatus");
@@ -413,7 +493,7 @@ TEST_F(CloudReportStatusTest, DbStatusIsChunkedWhenExceedingPayloadLimit) {
 }
 
 TEST_F(CloudReportStatusTest, DbStatusChunk0HandlesSmallLimitWhereNoListFitsInFirstChunk) {
-  config.maxPayloadBytes = 550;
+  config.maxPayloadBytes = 720;
   ASSERT_TRUE(enableSync());
   ASSERT_TRUE(db.createList("alpha"));
   ASSERT_TRUE(db.createList("beta"));
@@ -421,7 +501,7 @@ TEST_F(CloudReportStatusTest, DbStatusChunk0HandlesSmallLimitWhereNoListFitsInFi
 
   ASSERT_TRUE(cloudSends(getReportJson()));
   ASSERT_GE(publishedCount(), 2u);
-  EXPECT_LE(payload(0).size(), 550u);
+  EXPECT_LE(payload(0).size(), 720u);
   JsonDocument msg0 = message(0);
   EXPECT_FALSE(msg0["last"].as<bool>());
   EXPECT_EQ(msg0["listConfig"].as<JsonArray>().size(), 0u);
@@ -430,7 +510,7 @@ TEST_F(CloudReportStatusTest, DbStatusChunk0HandlesSmallLimitWhereNoListFitsInFi
 
   std::vector<JsonDocument> chunks;
   for (size_t i = 0; i < publishedCount(); i++) {
-    EXPECT_LE(payload(i).size(), 550u);
+    EXPECT_LE(payload(i).size(), 720u);
     chunks.push_back(message(i));
   }
   auto byName = collectListConfigs(chunks);
