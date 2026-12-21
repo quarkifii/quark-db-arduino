@@ -328,10 +328,11 @@ TEST_P(CloudListTypesRoundTrip, WipedListIsRestoredInItsOwnForm) {
   const Names before = findNames("data", "{}");
   const std::string fileBefore = SPIFFS.readRaw(listPath("data"));
 
-  // Flash wiped: the sketch creates the list again and syncs it
+  // Flash wiped: the sketch creates the list again and syncs it. The new
+  // list has a new instance id, so only a forced restore pulls the backup
   SPIFFS.reset();
   ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
-  config.restoreOnMismatch = true;
+  config.forceRestore = true;
   ASSERT_TRUE(enableSync());
   createList("data", form);
   ASSERT_TRUE(db.enableListSync("data"));

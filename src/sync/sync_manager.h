@@ -69,12 +69,15 @@
 //         current id          -> push the missing ops, or a snapshot when
 //                                they rolled over; if the local file was
 //                                lost and created again, pull the cloud
-//                                copy when the restore option allows it
+//                                copy (QUARK_RESTORE_ON_MISMATCH or FORCE)
 //         id in the history   -> the device deleted it on purpose: never
 //                                restore, push a snapshot ("drop" if the
 //                                list no longer exists)
-//         unknown id          -> the device has no memory of it (wiped):
-//                                pull when allowed, otherwise push a snapshot
+//         unknown id          -> another list of that name, a wiped flash:
+//                                pull only with QUARK_RESTORE_FORCE,
+//                                otherwise push a snapshot
+//       Local changes made while a restore is pending are replayed on the
+//       restored copy and published as ops of the adopted instance
 //         no copy             -> push a snapshot
 //   {"type":"ack","list":"cfg","mid":102}
 //       acknowledges the "op" or final "snapshot" chunk published with that
@@ -122,6 +125,7 @@ class DBSyncManager : public DBWriteListener {
     DBReadProcessor* readProcessor;
     DBCacheManager* cacheManager;
     DBCloudTask cloudTask;
+    DBWriteProcessor* writeProcessor;
     DBUtils* dbUtils;
     QuarkTransport* transport;
     QuarkSyncConfig config;
@@ -144,11 +148,16 @@ class DBSyncManager : public DBWriteListener {
     String listStatusJson(const String& listName);
     bool sendStatusReport();
     bool sendQuery(SyncListState* state);
+    bool answersOpenQuery(SyncListState* state, unsigned long mid);
+    unsigned long queryRetryWait(SyncListState* state);
+    void retryQueries();
     bool sendRestore(SyncListState* state);
     bool sendDrop(SyncListState* state, const String& inst);
     int pushPending(SyncListState* state);
     int pushSnapshot(SyncListState* state);
-    bool restoreAllowed(SyncListState* state);
+    bool restoreAllowed(SyncListState* state, bool sameInstance);
+    bool autoRestore(SyncListState* state, const char* reason, long cloudSeq);
+    int replayLocalChanges(const String& listName, const String& replayFile, long fromSeq);
     bool handleStatus(SyncListState* state, JsonObject msg);
     bool handleRequest(SyncListState* state, JsonObject msg);
     bool handleAck(SyncListState* state, JsonObject msg);

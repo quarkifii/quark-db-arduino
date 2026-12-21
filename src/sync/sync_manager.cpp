@@ -76,6 +76,7 @@ DBSyncManager::DBSyncManager() {
   oplog = NULL;
   readProcessor = NULL;
   cacheManager = NULL;
+  writeProcessor = NULL;
   dbUtils = new DBUtils();
   transport = NULL;
   enabled = false;
@@ -108,6 +109,7 @@ void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor, DBCache
   this->oplog = oplog;
   this->readProcessor = readProcessor;
   this->cacheManager = cacheManager;
+  this->writeProcessor = writeProcessor;
   this->lastReportAt = millis();
   cloudTask.init(this, readProcessor, writeProcessor);
 }
@@ -211,11 +213,43 @@ uint8_t DBSyncManager::listFormat(const String& listName) {
   return dbUtils->isCompactList(listName) ? QUARKDB_SYNC_FORMAT_COMPACT : QUARKDB_SYNC_FORMAT_JSON;
 }
 
-bool DBSyncManager::restoreAllowed(SyncListState* s) {
-  if (s->restore == QUARK_RESTORE_INHERIT) {
-    return config.restoreOnMismatch;
+// Whether the cloud copy may replace the local list without being asked.
+// sameInstance: the cloud holds this list's own instance (the local file
+// was lost); otherwise an instance this device has no record of, which is
+// only restored with QUARK_RESTORE_FORCE.
+bool DBSyncManager::restoreAllowed(SyncListState* s, bool sameInstance) {
+  int8_t mode = s->restore;
+  if (mode == QUARK_RESTORE_INHERIT) {
+    mode = config.forceRestore ? QUARK_RESTORE_FORCE
+                               : (config.restoreOnMismatch ? QUARK_RESTORE_ON_MISMATCH : QUARK_RESTORE_NEVER);
   }
-  return s->restore == QUARK_RESTORE_ON_MISMATCH;
+  if (mode == QUARK_RESTORE_FORCE) {
+    return true;
+  }
+  return sameInstance && mode == QUARK_RESTORE_ON_MISMATCH;
+}
+
+// Status driven restore. One that failed (timed out, refused snapshot) is
+// not tried again by every following status, which would loop without
+// end against a cloud that cannot serve it: the list waits, its local
+// changes kept in the oplog, until the next syncCloud() or restoreFromCloud().
+// cloudSeq >= 0: the cloud holds this list's own instance up to cloudSeq,
+// so every later local entry is missing from its copy and is replayed.
+bool DBSyncManager::autoRestore(SyncListState* s, const char* reason, long cloudSeq) {
+  if (s->autoRestoreFailed) {
+    Serial.println("Sync: automatic restore failed before, waiting for syncCloud() or restoreFromCloud() ->" + s->name);
+    s->state = QUARK_SYNC_UNKNOWN;
+    return false;
+  }
+  Serial.println("Sync: " + String(reason) + ", restoring ->" + s->name);
+  if (!sendRestore(s)) {
+    return false;
+  }
+  s->restoreAuto = true;
+  if (cloudSeq >= 0 && cloudSeq < s->restoreFromSeq) {
+    s->restoreFromSeq = cloudSeq;
+  }
+  return true;
 }
 
 // ------------------------------------------------------------ list API ----
@@ -270,6 +304,7 @@ bool DBSyncManager::getSyncInfo(String listName, JsonDocument* info) {
   (*info)["history"] = s->history;
   (*info)["lost"] = s->lost;
   (*info)["queryMid"] = s->queryMid;
+  (*info)["queryRetries"] = s->queryRetries;
   (*info)["restoreMid"] = s->restoreMid;
   (*info)["syncEnabled"] = enabled;
   return true;
@@ -324,6 +359,13 @@ void DBSyncManager::onListReplaced(const String& listName) {
     return;
   }
   SyncListState* s = oplog->get(listName);
+  if (s->state == QUARK_SYNC_RESTORING) {
+    // The local list was replaced as a whole: the cloud copy must not overwrite it
+    Serial.println("Sync: list replaced locally, pending restore cancelled ->" + listName);
+    s->restoreAuto = false;  // cancelled, not failed
+    abortRestore(s);
+    s->restoreFromSeq = -1;  // the replaced list supersedes the changes before it
+  }
   oplog->clearLog(listName);
   s->seq = s->seq + 1;
   oplog->save(s);
@@ -355,9 +397,11 @@ void DBSyncManager::afterLocalChange(const String& listName, long seq) {
   if (s->state == QUARK_SYNC_IN_SYNC) {
     pushPending(s);
   } else if (s->state == QUARK_SYNC_UNKNOWN) {
-    sendQuery(s);
+    if (!s->autoRestoreFailed) {
+      sendQuery(s);
+    }
   } else if (s->state == QUARK_SYNC_QUERIED && config.queryTimeoutMs > 0 &&
-             millis() - s->queriedAt >= config.queryTimeoutMs) {
+             millis() - s->queriedAt >= queryRetryWait(s)) {
     // The answer to the last query never came: ask once more (one message
     // per timeout period, only when there is something new to sync)
     Serial.println("Sync: no answer from cloud, querying again ->" + listName);
@@ -383,17 +427,86 @@ bool DBSyncManager::settled(SyncListState* s) {
 
 // ------------------------------------------------------------ sending ----
 
+// While a list waits for a status, nothing about it is published but
+// queries, so the cloud state an answer describes cannot have been changed
+// by the device in between: an answer to any query of the current wait is
+// as good as the answer to the latest one. A wait starts with the first
+// query sent from another state and ends with the answer (or a failure).
 bool DBSyncManager::sendQuery(SyncListState* s) {
   unsigned long mid = newMid();
   String msg = header("query", s->name, s->inst, mid) + ",\"seq\":" + String(s->seq) + "}";
+  bool waiting = s->state == QUARK_SYNC_QUERIED && s->queryMid != 0;
+  s->queriedAt = millis();  // also paces the retry of a failed publish
   if (!publish(msg)) {
     s->state = QUARK_SYNC_UNKNOWN;
+    s->queryMid = 0;
+    s->queryFirstMid = 0;
+    s->queryFailed = true;
     return false;
   }
+  if (waiting) {
+    if (s->queryRetries < 255) {
+      s->queryRetries++;
+    }
+  } else {
+    s->queryFirstMid = mid;
+    s->queryRetries = 0;
+  }
+  s->queryFailed = false;
   s->state = QUARK_SYNC_QUERIED;
-  s->queriedAt = millis();
-  s->queryMid = mid;  // only the answer to this query counts
+  s->queryMid = mid;
   return true;
+}
+
+// mid is one of the queries sent since the list started waiting. Message
+// ids only grow (modulo 2^32), so the window is queryFirstMid..queryMid.
+bool DBSyncManager::answersOpenQuery(SyncListState* s, unsigned long mid) {
+  if (s->state != QUARK_SYNC_QUERIED || s->queryMid == 0 || mid == 0) {
+    return false;
+  }
+  return (unsigned long)(mid - s->queryFirstMid) <= (unsigned long)(s->queryMid - s->queryFirstMid);
+}
+
+// queryTimeoutMs, doubled for every retry that got no answer (bounded)
+unsigned long DBSyncManager::queryRetryWait(SyncListState* s) {
+  unsigned long wait = config.queryTimeoutMs;
+  for (uint8_t i = 0; i < s->queryRetries && i < __QUARKDB_SYNC_QUERY_BACKOFF_MAX__; i++) {
+    if (wait > 0x7FFFFFFFUL) {
+      break;
+    }
+    wait *= 2;
+  }
+  return wait;
+}
+
+// Called from reportStatus(): a query whose answer was lost (QoS 0, a
+// broker or client that dropped it, a cloud that answered late) is sent
+// again after queryRetryWait(), and a query that could not be published at
+// all after queryTimeoutMs, without waiting for a local change or a
+// reconnection. Bounded: at most one query per list per wait.
+void DBSyncManager::retryQueries() {
+  if (!online() || config.queryTimeoutMs == 0) {
+    return;
+  }
+  unsigned long now = millis();
+  for (int i = 0; i < oplog->size(); i++) {
+    SyncListState* s = oplog->at(i);
+    if (s == NULL) {
+      continue;
+    }
+    if (s->state == QUARK_SYNC_QUERIED) {
+      if (now - s->queriedAt >= queryRetryWait(s)) {
+        Serial.println("Sync: no answer from cloud, querying again ->" + s->name +
+                       " (retry " + String((unsigned int)s->queryRetries + 1) + ")");
+        sendQuery(s);
+      }
+    } else if (s->state == QUARK_SYNC_UNKNOWN && s->queryFailed &&
+               (s->inst.length() > 0 || s->history.length() > 0) &&
+               now - s->queriedAt >= config.queryTimeoutMs) {
+      Serial.println("Sync: query was not sent, trying again ->" + s->name);
+      sendQuery(s);
+    }
+  }
 }
 
 bool DBSyncManager::sendRestore(SyncListState* s) {
@@ -404,7 +517,13 @@ bool DBSyncManager::sendRestore(SyncListState* s) {
   s->restoreCount = 0;
   s->restoreChunk = 0;
   s->restoreInst = "";
-  s->restoreSeq = 0;
+  s->restoreSeq = -1;  // unknown until a chunk carries the cloud's "seq"
+  if (s->restoreFromSeq < 0) {
+    // Local changes after this are replayed on the restored copy. Kept
+    // across a failed attempt, so changes made since the first are not lost
+    s->restoreFromSeq = s->seq;
+  }
+  s->restoreAuto = false;
   unsigned long mid = newMid();
   String msg = header("restore", s->name, s->inst, mid) + ",\"seq\":" + String(s->seq) + "}";
   if (!publish(msg)) {
@@ -423,7 +542,12 @@ bool DBSyncManager::sendDrop(SyncListState* s, const String& inst) {
     return false;
   }
   Serial.println("Sync: dropped list reported ->" + s->name);
-  return oplog->disable(s->name);
+  // The tombstone and its history of deleted ids stay until a status shows
+  // the cloud no longer holds any of them (asked on the next syncCloud()).
+  // Forgetting them now would let a list created again under the same name
+  // take the deleted copy for one it has no record of.
+  s->state = QUARK_SYNC_UNKNOWN;
+  return true;
 }
 
 // Publishes every oplog entry the cloud does not have yet, in order. A
@@ -572,6 +696,7 @@ int DBSyncManager::pushSnapshot(SyncListState* s) {
   DBOplog::rememberSent(s, mid, s->seq);  // the last chunk commits the snapshot
   s->cloudSeq = s->seq;
   s->state = QUARK_SYNC_IN_SYNC;
+  s->restoreFromSeq = -1;  // the cloud now has the local changes
   settled(s);
   Serial.println("Sync: snapshot sent ->" + s->name + " (" + String(chunk + 1) + " chunks)");
   return (int)chunk + 1;
@@ -601,6 +726,7 @@ int DBSyncManager::syncCloud() {
     if (s->inst.length() == 0 && s->history.length() == 0) {
       continue;  // nothing to tell or ask
     }
+    s->autoRestoreFailed = false;  // a new connection may get further
     if (s->state == QUARK_SYNC_RESTORING) {
       checkRestoreTimeout(s);
       if (s->state == QUARK_SYNC_RESTORING) {
@@ -635,6 +761,7 @@ String DBSyncManager::statusMetaJson() {
          ",\"maxOplogBytes\":" + String((unsigned long)config.maxOplogBytes) +
          ",\"maxPayloadBytes\":" + String((unsigned long)config.maxPayloadBytes) +
          ",\"restoreOnMismatch\":" + String(config.restoreOnMismatch ? "true" : "false") +
+         ",\"forceRestore\":" + String(config.forceRestore ? "true" : "false") +
          ",\"queryTimeoutMs\":" + String(config.queryTimeoutMs) +
          ",\"maxInboundBytes\":" + String((unsigned long)config.maxInboundBytes) +
          ",\"maxRestoreBytes\":" + String((unsigned long)config.maxRestoreBytes) +
@@ -746,6 +873,7 @@ bool DBSyncManager::sendStatusReport() {
 }
 
 bool DBSyncManager::reportStatus() {
+  retryQueries();
   if (!transportConnected() || config.publishTopic.length() == 0) {
     return false;
   }
@@ -769,6 +897,7 @@ int DBSyncManager::restoreFromCloud(String listName) {
   if (!online()) {
     return 0;
   }
+  s->autoRestoreFailed = false;
   return sendRestore(s) ? 1 : 0;
 }
 
@@ -831,11 +960,18 @@ bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
   if (type == "status") {
     // Only the answer to the open query may cause traffic: a status for an
     // earlier query or an unsolicited one is ignored
-    if (s->state != QUARK_SYNC_QUERIED || !msg["mid"].is<unsigned long>() ||
-        msg["mid"].as<unsigned long>() != s->queryMid) {
+    if (s->state != QUARK_SYNC_QUERIED) {
+      Serial.println("Sync: status ignored, no query open ->" + listName);
       return false;
     }
-    s->queryMid = 0;  // answered; a duplicate is ignored
+    if (!msg["mid"].is<unsigned long>() || !answersOpenQuery(s, msg["mid"].as<unsigned long>())) {
+      Serial.println("Sync: status ignored, mid " + (msg["mid"].is<unsigned long>() ? String(msg["mid"].as<unsigned long>()) : String("missing or not a number")) +
+                     " is not an open query (" + String(s->queryFirstMid) + ".." + String(s->queryMid) + ") ->" + listName);
+      return false;
+    }
+    s->queryMid = 0;  // answered; a duplicate or a later answer of the same wait is ignored
+    s->queryFirstMid = 0;
+    s->queryRetries = 0;
     return handleStatus(s, msg);
   }
   if (type == "ack") {
@@ -872,20 +1008,20 @@ bool DBSyncManager::handleStatus(SyncListState* s, JsonObject msg) {
       Serial.println("Sync: cloud holds a deleted instance, sending snapshot ->" + s->name);
       return pushSnapshot(s) >= 0;
     }
-    // Unknown to this device, e.g. the flash was wiped
-    if (restoreAllowed(s)) {
-      Serial.println("Sync: unknown cloud instance, restoring ->" + s->name);
-      return sendRestore(s);
+    // Not this list's instance and unknown to this device (flash wiped,
+    // another device's copy, or a new list under the same name): only
+    // restored when forced, otherwise the local list replaces it
+    if (restoreAllowed(s, false)) {
+      return autoRestore(s, "unknown cloud instance, restore forced", -1);
     }
-    Serial.println("Sync: unknown cloud instance, sending snapshot ->" + s->name);
+    Serial.println("Sync: cloud holds another instance (" + cloudInst + "), sending snapshot ->" + s->name);
     return pushSnapshot(s) >= 0;
   }
   if (s->lost) {
     // Same instance, but the local file was lost and created again: the
     // cloud copy is the complete one
-    if (restoreAllowed(s)) {
-      Serial.println("Sync: local list was lost, restoring ->" + s->name);
-      return sendRestore(s);
+    if (restoreAllowed(s, true)) {
+      return autoRestore(s, "local list was lost", cloudSeq);
     }
     return pushSnapshot(s) >= 0;
   }
@@ -895,6 +1031,7 @@ bool DBSyncManager::handleStatus(SyncListState* s, JsonObject msg) {
   }
   s->cloudSeq = cloudSeq;
   s->state = QUARK_SYNC_IN_SYNC;
+  s->restoreFromSeq = -1;  // no restore: the pending ops go out as they are
   settled(s);
   if (cloudSeq == s->seq) {
     return true;
@@ -965,6 +1102,10 @@ void DBSyncManager::abortRestore(SyncListState* s) {
   s->restoreBytes = 0;
   s->restoreCrc = 0;
   s->restoreCount = 0;
+  if (s->restoreAuto) {
+    s->autoRestoreFailed = true;
+  }
+  s->restoreAuto = false;
 }
 
 // Snapshot chunks from the cloud, only while a restore was requested.
@@ -997,7 +1138,7 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
       return false;
     }
   }
-  if (msg["seq"].is<long>()) {
+  if (msg["seq"].is<long>() && msg["seq"].as<long>() >= 0) {
     s->restoreSeq = msg["seq"].as<long>();
   }
   String restoreFile = dbUtils->getRestoreFileName(s->name);
@@ -1102,20 +1243,102 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
   if (cacheManager != NULL) {
     cacheManager->removeList(s->name);
   }
+  // Changes made locally while the restore was pending are not lost: their
+  // oplog entries are set aside and applied to the restored copy below
+  long localSeq = s->seq;
+  long fromSeq = s->restoreFromSeq < 0 ? localSeq : s->restoreFromSeq;
+  s->restoreFromSeq = -1;
+  String replayFile = dbUtils->getReplayFileName(s->name);
+  String logFile = dbUtils->getOplogFileName(s->name);
+  if (SPIFFS.exists(replayFile)) {
+    SPIFFS.remove(replayFile);
+  }
+  bool replay = localSeq > fromSeq && SPIFFS.exists(logFile) && SPIFFS.rename(logFile, replayFile);
   oplog->clearLog(s->name);
   s->inst = s->restoreInst;
-  s->seq = s->restoreSeq;
+  // The cloud's position is the "seq" its snapshot carried. A snapshot
+  // without one says nothing about it: the device keeps counting from its
+  // own seq and asks the cloud (below), instead of starting at 0 and
+  // publishing ops the cloud would take for old ones
+  bool seqKnown = s->restoreSeq >= 0;
+  s->seq = seqKnown ? s->restoreSeq : localSeq;
   s->history = "";
   s->lost = false;
   oplog->save(s);
   DBOplog::forgetSent(s);  // acks for the previous instance no longer apply
-  s->cloudSeq = s->seq;
-  s->state = QUARK_SYNC_IN_SYNC;
+  s->cloudSeq = seqKnown ? s->seq : -1;
+  s->state = seqKnown ? QUARK_SYNC_IN_SYNC : QUARK_SYNC_UNKNOWN;
   s->restoreMid = 0;
   s->restoreChunk = 0;
   s->restoreBytes = 0;
+  s->restoreAuto = false;
+  s->autoRestoreFailed = false;
   Serial.println("Sync: list restored from cloud ->" + s->name);
+  if (localSeq > fromSeq) {
+    int replayed = replay ? replayLocalChanges(s->name, replayFile, fromSeq) : 0;
+    if (replayed < localSeq - fromSeq) {
+      Serial.println("WARN: Sync could replay only " + String(replayed) + " of " + String(localSeq - fromSeq) +
+                     " local changes made during the restore ->" + s->name);
+    }
+  }
+  if (!seqKnown) {
+    Serial.println("WARN: Sync snapshot carried no \"seq\", asking the cloud for its position ->" + s->name);
+    if (s->state == QUARK_SYNC_UNKNOWN && online()) {
+      sendQuery(s);  // a replayed change may already have asked
+    }
+  }
   return true;
+}
+
+// Applies the oplog entries after fromSeq, set aside in replayFile, to the
+// restored list through the normal write path: each becomes a new entry of
+// the adopted instance and is published like any other change. Returns the
+// number of entries applied (refused ones, e.g. a list full, are counted).
+int DBSyncManager::replayLocalChanges(const String& listName, const String& replayFile, long fromSeq) {
+  int replayed = 0;
+  File file = SPIFFS.open(replayFile, "r");
+  if (!file) {
+    return 0;
+  }
+  if (writeProcessor == NULL) {
+    file.close();
+    SPIFFS.remove(replayFile);
+    return 0;
+  }
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+    line.trim();
+    long seq = DBOplog::parseSeq(line);
+    if (seq <= fromSeq) {
+      continue;
+    }
+    JsonDocument entry;
+    if (deserializeJson(entry, line)) {
+      continue;  // torn line
+    }
+    String op = entry["op"] | "";
+    String selector;
+    if (!entry["sel"].isNull()) {
+      serializeJson(entry["sel"], selector);
+    }
+    JsonObject doc = entry["doc"].as<JsonObject>();
+    if (op == "add" && !doc.isNull()) {
+      writeProcessor->addRecord(listName, &doc);
+    } else if (op == "update" && !doc.isNull() && selector.length() > 0) {
+      writeProcessor->updateRecords(listName, selector, &doc);
+    } else if (op == "delete" && selector.length() > 0) {
+      writeProcessor->deleteRecords(listName, selector);
+    } else {
+      continue;
+    }
+    replayed++;
+  }
+  file.close();
+  SPIFFS.remove(replayFile);
+  if (replayed > 0) {
+    Serial.println("Sync: replayed " + String(replayed) + " local change(s) on the restored list ->" + listName);
+  }
+  return replayed;
 }
 
 // MQTT topic filter matching: "+" matches one level, "#" the rest

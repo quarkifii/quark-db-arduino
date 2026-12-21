@@ -108,6 +108,9 @@ SyncListState* DBOplog::allocate(const String& listName) {
       s->cloudSeq = -1;
       s->queriedAt = 0;
       s->queryMid = 0;
+      s->queryFirstMid = 0;
+      s->queryRetries = 0;
+      s->queryFailed = false;
       s->restoreMid = 0;
       forgetSent(s);
       s->lastRequestAt = 0;
@@ -118,6 +121,9 @@ SyncListState* DBOplog::allocate(const String& listName) {
       s->restoreChunk = 0;
       s->restoreInst = "";
       s->restoreSeq = 0;
+      s->restoreFromSeq = -1;
+      s->restoreAuto = false;
+      s->autoRestoreFailed = false;
       s->restoreFormat = 0;
       s->restoreLastTs = -1;
       return s;
@@ -175,6 +181,12 @@ bool DBOplog::load(SyncListState* state) {
   String restoreFile = dbUtils->getRestoreFileName(state->name);
   if (SPIFFS.exists(restoreFile)) {
     SPIFFS.remove(restoreFile);
+  }
+  // Local changes whose replay on top of a restore was interrupted
+  String replayFile = dbUtils->getReplayFileName(state->name);
+  if (SPIFFS.exists(replayFile)) {
+    Serial.println("WARN: Sync replay of local changes after a restore was interrupted, discarded ->" + state->name);
+    SPIFFS.remove(replayFile);
   }
   return true;
 }
@@ -239,6 +251,7 @@ bool DBOplog::enable(const String& listName, QuarkRestoreMode restore) {
     s->lost = false;
     s->state = QUARK_SYNC_UNKNOWN;
     s->cloudSeq = -1;
+    s->restoreFromSeq = -1;
     forgetSent(s);
     clearLog(listName);
   }
@@ -265,6 +278,10 @@ bool DBOplog::disable(const String& listName) {
   String restoreFile = dbUtils->getRestoreFileName(listName);
   if (SPIFFS.exists(restoreFile)) {
     SPIFFS.remove(restoreFile);
+  }
+  String replayFile = dbUtils->getReplayFileName(listName);
+  if (SPIFFS.exists(replayFile)) {
+    SPIFFS.remove(replayFile);
   }
   return ok;
 }
@@ -300,6 +317,7 @@ bool DBOplog::markDropped(const String& listName) {
   s->seq = s->seq + 1;
   s->state = QUARK_SYNC_UNKNOWN;
   s->cloudSeq = -1;
+  s->restoreFromSeq = -1;
   forgetSent(s);
   clearLog(listName);
   return save(s);

@@ -41,15 +41,24 @@
 #define __QUARKDB_MAX_INSTANCE_HISTORY__  8
 // Recently published (message id, seq) pairs kept per list to correlate acks
 #define __QUARKDB_SYNC_ACK_WINDOW__  8
+// Unanswered queries back off up to queryTimeoutMs * 2^this between retries
+#define __QUARKDB_SYNC_QUERY_BACKOFF_MAX__  3
 // Periodic interval for QuarkDB::reportStatus() status reports to the cloud
 #define __QUARKDB_STATUS_REPORT_INTERVAL_MS__  30000UL
 
-// Whether a list may be rewritten from the cloud copy when the cloud holds a
-// different instance of the list (e.g. the device flash was wiped).
+// Whether a list may be rewritten from the cloud copy automatically, when
+// the answer to a query shows the cloud copy is the better one. Every list
+// has an instance id ("inst"); the cloud copy only replaces the local list
+// when it belongs to that same instance, unless QUARK_RESTORE_FORCE is set.
+// An instance this device deleted on purpose is never restored.
+// restoreFromCloud() is explicit and always honoured.
 enum QuarkRestoreMode : int8_t {
-  QUARK_RESTORE_INHERIT = -1,      // per list default: use QuarkSyncConfig::restoreOnMismatch
+  QUARK_RESTORE_INHERIT = -1,      // per list default: use QuarkSyncConfig::forceRestore / restoreOnMismatch
   QUARK_RESTORE_NEVER = 0,         // device is master: push a snapshot to the cloud
-  QUARK_RESTORE_ON_MISMATCH = 1    // pull the cloud copy and replace the local list
+  QUARK_RESTORE_ON_MISMATCH = 1,   // restore when the cloud holds this list's own instance and the
+                                   // local file was lost; any other instance gets a snapshot
+  QUARK_RESTORE_FORCE = 2          // also restore when the cloud holds an instance this device has
+                                   // no record of (e.g. the flash was wiped)
 };
 
 // Global sync configuration passed to QuarkDB::enableSync()
@@ -58,9 +67,13 @@ struct QuarkSyncConfig {
   String subscribeTopic;   // cloud -> device (status, acks, snapshots); may use MQTT wildcards
   size_t maxOplogBytes = __QUARKDB_DEFAULT_MAX_OPLOG_BYTES__;
   size_t maxPayloadBytes = __QUARKDB_DEFAULT_MAX_PAYLOAD_BYTES__;
-  bool restoreOnMismatch = false;  // default for lists using QUARK_RESTORE_INHERIT
-  // How long a list waits for the cloud "status" after a query before a
-  // change triggers a new query (0 = wait until the next syncCloud())
+  bool restoreOnMismatch = false;  // default for lists using QUARK_RESTORE_INHERIT (QUARK_RESTORE_ON_MISMATCH)
+  bool forceRestore = false;       // default for lists using QUARK_RESTORE_INHERIT (QUARK_RESTORE_FORCE, wins)
+  // How long a list waits for the cloud "status" after a query before it
+  // queries again (0 = wait until the next syncCloud()). The query is sent
+  // again by reportStatus() (call it in loop()) or by the next change; each
+  // retry without an answer doubles the wait, up to
+  // 2^__QUARKDB_SYNC_QUERY_BACKOFF_MAX__ times this value
   unsigned long queryTimeoutMs = 30000;
   // ---- limits against a misbehaving cloud ----
   // Largest inbound message accepted (longer payloads are dropped unparsed)

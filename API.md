@@ -1552,7 +1552,8 @@ syncConfig.subscribeTopic = "devices/esp-1/quarkdb/in";  // cloud -> device (MQT
 syncConfig.maxOplogBytes = 4096;          // per list oplog cap on flash (default 4096)
 syncConfig.maxPayloadBytes = 1024;        // largest MQTT payload built (default 1024)
 syncConfig.restoreOnMismatch = false;     // default restore policy (see below)
-syncConfig.queryTimeoutMs = 30000;        // re-query on the next change if the cloud never answered (0 = never)
+syncConfig.forceRestore = false;          // also restore instances this device has no record of
+syncConfig.queryTimeoutMs = 30000;        // re-query if the cloud never answered, backing off up to 8x (0 = never)
 // limits against a misbehaving cloud (defaults shown)
 syncConfig.maxInboundBytes = 1024;        // longer inbound messages are dropped unparsed
 syncConfig.maxRestoreBytes = 65536;       // a restore staging more than this is aborted
@@ -1601,18 +1602,35 @@ the right thing:
 | cloud holds | meaning | device does |
 |-------------|---------|-------------|
 | the current instance | normal | sends the missing ops (or a snapshot after a rollover) |
-| the current instance, local list `lost` | data lost before a delete | restores when allowed, otherwise pushes a snapshot |
-| an instance in the history | deleted on purpose, cloud was never told | never restores: pushes a snapshot (or `drop` if the list no longer exists) |
-| an instance it never issued | no memory of it: flash wiped (or another device's copy) | restores when allowed, otherwise pushes a snapshot |
+| the current instance, local list `lost` | data lost before a delete | restores with `QUARK_RESTORE_ON_MISMATCH` or `QUARK_RESTORE_FORCE`, otherwise pushes a snapshot |
+| an instance in the history | deleted on purpose, cloud was never told | never restores, not even forced: pushes a snapshot (or `drop` if the list no longer exists) |
+| an instance it never issued | another list of the same name, a wiped flash, another device's copy | restores only with `QUARK_RESTORE_FORCE`, otherwise pushes a snapshot |
 | nothing | | pushes a snapshot |
 
-The restore option:
-* `QUARK_RESTORE_NEVER` (the default through `restoreOnMismatch = false`):
-  the device is master; the cloud copy is replaced by a snapshot.
-* `QUARK_RESTORE_ON_MISMATCH`: pull the cloud copy in the two cases above
-  and replace the local list with it, adopting the cloud instance id and
-  sequence number.
-* `QUARK_RESTORE_INHERIT`: use `QuarkSyncConfig::restoreOnMismatch`.
+The restore option. Every list has its own instance id (`inst`); a cloud
+copy replaces the local list automatically only when it belongs to that
+same instance, unless the restore is forced:
+* `QUARK_RESTORE_NEVER` (the default): the device is master; the cloud copy
+  is replaced by a snapshot.
+* `QUARK_RESTORE_ON_MISMATCH`: pull the cloud copy when it is this list's
+  own instance and the local file was lost. A cloud copy of any other
+  instance is replaced by a snapshot.
+* `QUARK_RESTORE_FORCE`: also pull a cloud copy of an instance this device
+  has no record of, e.g. to rebuild a list after the flash was wiped (the
+  recreated list gets a new instance id). The device adopts the cloud
+  instance id and sequence number.
+* `QUARK_RESTORE_INHERIT`: use `QuarkSyncConfig::forceRestore` if set,
+  otherwise `QuarkSyncConfig::restoreOnMismatch`.
+
+An instance this device deleted on purpose is never restored automatically,
+whatever the option. A deleted list keeps the ids in its history after the
+`drop` was sent, until a `status` shows the cloud holds none of them, so a
+list created again under the same name is never mistaken for a wiped one.
+
+An automatic restore that fails (the snapshot never arrives within
+`restoreTimeoutMs`, or is refused) is not tried again by the following
+answers, which would loop; the list waits, with its local changes kept in
+the oplog, until the next `syncCloud()` or `restoreFromCloud()`.
 
 The history is cleared as soon as the cloud is known to hold the current
 instance (it holds one copy per name, so older ids can no longer come back).
@@ -1646,8 +1664,12 @@ Nothing blocks: after `syncCloud()` a list is in state `queried` and changes
 made before the `status` arrives are only logged, never pushed blindly. The
 answer comes in through `handleMessage()` (i.e. `mqtt.loop()`), and the
 accumulated entries go out in order then. If no answer arrives within
-`queryTimeoutMs`, the next change sends a new `query` instead of waiting
-for the next `syncCloud()`.
+`queryTimeoutMs`, `reportStatus()` (called in `loop()`) or the next change
+sends a new `query`, without waiting for the next `syncCloud()`. Every
+retry that is not answered doubles the wait, up to 8 × `queryTimeoutMs`
+(`__QUARKDB_SYNC_QUERY_BACKOFF_MAX__`). An answer to *any* query sent
+during the same wait is accepted, so a cloud that answers late is not
+ignored. A query that could not be published is retried the same way.
 
 Instance ids are exchanged on every handshake: the `query` carries the
 device's id, the `status` the cloud's. After a flash wipe the recreated list
@@ -1679,7 +1701,8 @@ or retries on its own: every outbound message is caused by a local write,
 by `syncCloud()`, or by exactly one inbound message the device was waiting
 for. Against a misbehaving cloud:
 * a `status` is only acted on while the list is waiting for one (state
-  `queried`) and only if it carries the `mid` of that query, and only once;
+  `queried`), only if it carries the `mid` of a query sent during that wait,
+  and only once (an ignored `status` is reported on Serial with the reason);
   anything else is ignored. An `ack` can only move the known cloud position
   forward, only for a `mid` the device published, and never sends anything;
 * a `request` is served at most once per `minCloudRequestIntervalMs` per
@@ -1689,13 +1712,15 @@ for. Against a misbehaving cloud:
   with an instance id, up to `maxRestoreBytes`, and within
   `restoreTimeoutMs` of the request, and the staged copy replaces the list
   only when the `crc`/`count` of the last chunk match; anything else is
-  refused and the staging file is removed, the local list untouched. A timed out restore is
-  not retried (call `restoreFromCloud()` again if wanted);
+  refused and the staging file is removed, the local list untouched. A failed
+  automatic restore is not retried before the next `syncCloud()` (or an
+  explicit `restoreFromCloud()`);
 * inbound payloads longer than `maxInboundBytes` are dropped before they
   are parsed; messages for unknown or invalid list names or unknown types are
   ignored;
-* the only unsolicited re-send is one `query` per `queryTimeoutMs`, and only
-  when a local change has something to sync.
+* the only unsolicited re-send is a `query` for a list still waiting for its
+  `status`, at most once per `queryTimeoutMs`, doubling up to 8 × that while
+  it stays unanswered.
 
 ### Restore from Cloud
 ```arduino
@@ -1707,9 +1732,23 @@ carry the integrity check of the whole snapshot, `crc` and `count` (see
 Messages); the device computes both while staging and **only installs the
 staged file** (with the same crash-safe swap as updates) **when they
 match**. A mismatch or a missing checksum discards the staged copy and
-leaves the local list untouched. Local changes made while waiting are
-discarded together with the oplog once installed. Snapshots that were not
-requested are ignored.
+leaves the local list untouched. Snapshots that were not requested are
+ignored.
+
+The device adopts the cloud's instance id and the `seq` the snapshot
+carries, and its next op is numbered `seq + 1`. The cloud must therefore
+send its current `seq` (a JSON integer) in the snapshot. A snapshot without
+it is still installed, but the device keeps its own sequence number and
+queries the cloud right away; changes wait for that answer.
+
+Local changes made while the restore was pending are not lost: once the
+cloud copy is installed, their oplog entries are applied to it in order
+(add, update and delete through the normal write path) and published as
+ops of the adopted instance. When the cloud held the list's own instance,
+every local change after the cloud's `seq` is replayed this way. Changes
+that rolled out of the oplog (`maxOplogBytes`) cannot be replayed and are
+reported with a `WARN:` line. Importing the list (`importList`,
+`importAll`, `pushImport`) while a restore is pending cancels the restore.
 
 ### Sync Status
 ```arduino
@@ -1732,7 +1771,7 @@ Call `reportStatus()` in `loop()`. Once `enableSync(&transport, config)` has att
 
 The cloud can also request an immediate report at any time by sending `{"__quarkdb__msg__":true,"type":"getReport"}` on `subscribeTopic`, which triggers `dbStatus` immediately and resets the 30-second timer.
 
-If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` (`isSyncEnabled`, `maxOplogBytes`, `maxPayloadBytes`, `restoreOnMismatch`, `queryTimeoutMs`, `maxInboundBytes`, `maxRestoreBytes`, `restoreTimeoutMs`, `minCloudRequestIntervalMs`, `cloudTasksEnabled`, `taskChunkBytes`) and `coreConfig` (`maxRecord`, `maxRecordSize`, `maxListCount`, `maxCachedList`, `maxCacheRecordsSize`, `filterSize`, `updateCmdSize`), and `listConfig` (`listName`, `type` in `jsonl`/`compact`/`cached`/`timestamp`, `recordCount`, `isListSyncEnabled`, `state`, `seq`, `cloudSeq`, `pending`) is distributed across chunks without document data.
+If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` (`isSyncEnabled`, `maxOplogBytes`, `maxPayloadBytes`, `restoreOnMismatch`, `forceRestore`, `queryTimeoutMs`, `maxInboundBytes`, `maxRestoreBytes`, `restoreTimeoutMs`, `minCloudRequestIntervalMs`, `cloudTasksEnabled`, `taskChunkBytes`) and `coreConfig` (`maxRecord`, `maxRecordSize`, `maxListCount`, `maxCachedList`, `maxCacheRecordsSize`, `filterSize`, `updateCmdSize`), and `listConfig` (`listName`, `type` in `jsonl`/`compact`/`cached`/`timestamp`, `recordCount`, `isListSyncEnabled`, `state`, `seq`, `cloudSeq`, `pending`) is distributed across chunks without document data.
 
 ### Oplog and Rollover
 * `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1}`
@@ -1761,9 +1800,10 @@ Every message the device publishes carries a numeric **message id** `mid`
 (unique per message, starting at a random value on each boot). The cloud
 correlates its answers to it, which is what keeps late or reordered answers
 from being applied to the wrong request:
-* a `status` must carry the `mid` of the query it answers; only the answer
-  to the query the device is currently waiting for is acted on, and only
-  once. A late answer to an earlier query is ignored;
+* a `status` must carry the `mid` of the query it answers; only an answer
+  to a query of the wait the device is currently in is acted on, and only
+  once. A late answer to a query of an earlier wait (before the list was
+  last in sync) is ignored;
 * every `snapshot` chunk answering a `restore` must carry the `mid` of that
   `restore`; chunks of a superseded request are refused;
 * an `ack` names the `mid` of the `op` (or final `snapshot` chunk) it
@@ -1831,7 +1871,8 @@ syncConfig.subscribeTopic = "devices/esp-1/quarkdb/in";  // cloud -> device (MQT
 syncConfig.maxOplogBytes = 4096;          // per list oplog cap on flash (default 4096)
 syncConfig.maxPayloadBytes = 1024;        // largest MQTT payload built (default 1024)
 syncConfig.restoreOnMismatch = false;     // default restore policy (see below)
-syncConfig.queryTimeoutMs = 30000;        // re-query on the next change if the cloud never answered (0 = never)
+syncConfig.forceRestore = false;          // also restore instances this device has no record of
+syncConfig.queryTimeoutMs = 30000;        // re-query if the cloud never answered, backing off up to 8x (0 = never)
 // limits against a misbehaving cloud (defaults shown)
 syncConfig.maxInboundBytes = 1024;        // longer inbound messages are dropped unparsed
 syncConfig.maxRestoreBytes = 65536;       // a restore staging more than this is aborted
@@ -1886,18 +1927,35 @@ the right thing:
 | cloud holds | meaning | device does |
 |-------------|---------|-------------|
 | the current instance | normal | sends the missing ops (or a snapshot after a rollover) |
-| the current instance, local list `lost` | data lost before a delete | restores when allowed, otherwise pushes a snapshot |
-| an instance in the history | deleted on purpose, cloud was never told | never restores: pushes a snapshot (or `drop` if the list no longer exists) |
-| an instance it never issued | no memory of it: flash wiped (or another device's copy) | restores when allowed, otherwise pushes a snapshot |
+| the current instance, local list `lost` | data lost before a delete | restores with `QUARK_RESTORE_ON_MISMATCH` or `QUARK_RESTORE_FORCE`, otherwise pushes a snapshot |
+| an instance in the history | deleted on purpose, cloud was never told | never restores, not even forced: pushes a snapshot (or `drop` if the list no longer exists) |
+| an instance it never issued | another list of the same name, a wiped flash, another device's copy | restores only with `QUARK_RESTORE_FORCE`, otherwise pushes a snapshot |
 | nothing | | pushes a snapshot |
 
-The restore option:
-* `QUARK_RESTORE_NEVER` (the default through `restoreOnMismatch = false`):
-  the device is master; the cloud copy is replaced by a snapshot.
-* `QUARK_RESTORE_ON_MISMATCH`: pull the cloud copy in the two cases above
-  and replace the local list with it, adopting the cloud instance id and
-  sequence number.
-* `QUARK_RESTORE_INHERIT`: use `QuarkSyncConfig::restoreOnMismatch`.
+The restore option. Every list has its own instance id (`inst`); a cloud
+copy replaces the local list automatically only when it belongs to that
+same instance, unless the restore is forced:
+* `QUARK_RESTORE_NEVER` (the default): the device is master; the cloud copy
+  is replaced by a snapshot.
+* `QUARK_RESTORE_ON_MISMATCH`: pull the cloud copy when it is this list's
+  own instance and the local file was lost. A cloud copy of any other
+  instance is replaced by a snapshot.
+* `QUARK_RESTORE_FORCE`: also pull a cloud copy of an instance this device
+  has no record of, e.g. to rebuild a list after the flash was wiped (the
+  recreated list gets a new instance id). The device adopts the cloud
+  instance id and sequence number.
+* `QUARK_RESTORE_INHERIT`: use `QuarkSyncConfig::forceRestore` if set,
+  otherwise `QuarkSyncConfig::restoreOnMismatch`.
+
+An instance this device deleted on purpose is never restored automatically,
+whatever the option. A deleted list keeps the ids in its history after the
+`drop` was sent, until a `status` shows the cloud holds none of them, so a
+list created again under the same name is never mistaken for a wiped one.
+
+An automatic restore that fails (the snapshot never arrives within
+`restoreTimeoutMs`, or is refused) is not tried again by the following
+answers, which would loop; the list waits, with its local changes kept in
+the oplog, until the next `syncCloud()` or `restoreFromCloud()`.
 
 The history is cleared as soon as the cloud is known to hold the current
 instance (it holds one copy per name, so older ids can no longer come back).
@@ -1931,8 +1989,12 @@ Nothing blocks: after `syncCloud()` a list is in state `queried` and changes
 made before the `status` arrives are only logged, never pushed blindly. The
 answer comes in through `handleMessage()` (i.e. `mqtt.loop()`), and the
 accumulated entries go out in order then. If no answer arrives within
-`queryTimeoutMs`, the next change sends a new `query` instead of waiting
-for the next `syncCloud()`.
+`queryTimeoutMs`, `reportStatus()` (called in `loop()`) or the next change
+sends a new `query`, without waiting for the next `syncCloud()`. Every
+retry that is not answered doubles the wait, up to 8 × `queryTimeoutMs`
+(`__QUARKDB_SYNC_QUERY_BACKOFF_MAX__`). An answer to *any* query sent
+during the same wait is accepted, so a cloud that answers late is not
+ignored. A query that could not be published is retried the same way.
 
 Instance ids are exchanged on every handshake: the `query` carries the
 device's id, the `status` the cloud's. After a flash wipe the recreated list
@@ -1964,7 +2026,8 @@ or retries on its own: every outbound message is caused by a local write,
 by `syncCloud()`, or by exactly one inbound message the device was waiting
 for. Against a misbehaving cloud:
 * a `status` is only acted on while the list is waiting for one (state
-  `queried`) and only if it carries the `mid` of that query, and only once;
+  `queried`), only if it carries the `mid` of a query sent during that wait,
+  and only once (an ignored `status` is reported on Serial with the reason);
   anything else is ignored. An `ack` can only move the known cloud position
   forward, only for a `mid` the device published, and never sends anything;
 * a `request` is served at most once per `minCloudRequestIntervalMs` per
@@ -1974,13 +2037,15 @@ for. Against a misbehaving cloud:
   with an instance id, up to `maxRestoreBytes`, and within
   `restoreTimeoutMs` of the request, and the staged copy replaces the list
   only when the `crc`/`count` of the last chunk match; anything else is
-  refused and the staging file is removed, the local list untouched. A timed out restore is
-  not retried (call `restoreFromCloud()` again if wanted);
+  refused and the staging file is removed, the local list untouched. A failed
+  automatic restore is not retried before the next `syncCloud()` (or an
+  explicit `restoreFromCloud()`);
 * inbound payloads longer than `maxInboundBytes` are dropped before they
   are parsed; messages for unknown or invalid list names or unknown types are
   ignored;
-* the only unsolicited re-send is one `query` per `queryTimeoutMs`, and only
-  when a local change has something to sync.
+* the only unsolicited re-send is a `query` for a list still waiting for its
+  `status`, at most once per `queryTimeoutMs`, doubling up to 8 × that while
+  it stays unanswered.
 
 ### Restore from Cloud
 ```arduino
@@ -1992,9 +2057,23 @@ carry the integrity check of the whole snapshot, `crc` and `count` (see
 Messages); the device computes both while staging and **only installs the
 staged file** (with the same crash-safe swap as updates) **when they
 match**. A mismatch or a missing checksum discards the staged copy and
-leaves the local list untouched. Local changes made while waiting are
-discarded together with the oplog once installed. Snapshots that were not
-requested are ignored.
+leaves the local list untouched. Snapshots that were not requested are
+ignored.
+
+The device adopts the cloud's instance id and the `seq` the snapshot
+carries, and its next op is numbered `seq + 1`. The cloud must therefore
+send its current `seq` (a JSON integer) in the snapshot. A snapshot without
+it is still installed, but the device keeps its own sequence number and
+queries the cloud right away; changes wait for that answer.
+
+Local changes made while the restore was pending are not lost: once the
+cloud copy is installed, their oplog entries are applied to it in order
+(add, update and delete through the normal write path) and published as
+ops of the adopted instance. When the cloud held the list's own instance,
+every local change after the cloud's `seq` is replayed this way. Changes
+that rolled out of the oplog (`maxOplogBytes`) cannot be replayed and are
+reported with a `WARN:` line. Importing the list (`importList`,
+`importAll`, `pushImport`) while a restore is pending cancels the restore.
 
 The restored copy keeps the form of the local list, so every list form is
 backed up and restored the same way:
@@ -2032,7 +2111,7 @@ Call `reportStatus()` in `loop()`. Once `enableSync(&transport, config)` has att
 
 The cloud can also request an immediate report at any time by sending `{"__quarkdb__msg__":true,"type":"getReport"}` on `subscribeTopic`, which triggers `dbStatus` immediately and resets the 30-second timer.
 
-If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` (`isSyncEnabled`, `maxOplogBytes`, `maxPayloadBytes`, `restoreOnMismatch`, `queryTimeoutMs`, `maxInboundBytes`, `maxRestoreBytes`, `restoreTimeoutMs`, `minCloudRequestIntervalMs`, `cloudTasksEnabled`, `taskChunkBytes`) and `coreConfig` (`maxRecord`, `maxRecordSize`, `maxListCount`, `maxCachedList`, `maxCacheRecordsSize`, `filterSize`, `updateCmdSize`), and `listConfig` (`listName`, `type` in `jsonl`/`compact`/`cached`/`timestamp`, `recordCount`, `isListSyncEnabled`, `state`, `seq`, `cloudSeq`, `pending`) is distributed across chunks without document data.
+If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` (`isSyncEnabled`, `maxOplogBytes`, `maxPayloadBytes`, `restoreOnMismatch`, `forceRestore`, `queryTimeoutMs`, `maxInboundBytes`, `maxRestoreBytes`, `restoreTimeoutMs`, `minCloudRequestIntervalMs`, `cloudTasksEnabled`, `taskChunkBytes`) and `coreConfig` (`maxRecord`, `maxRecordSize`, `maxListCount`, `maxCachedList`, `maxCacheRecordsSize`, `filterSize`, `updateCmdSize`), and `listConfig` (`listName`, `type` in `jsonl`/`compact`/`cached`/`timestamp`, `recordCount`, `isListSyncEnabled`, `state`, `seq`, `cloudSeq`, `pending`) is distributed across chunks without document data.
 
 ### Oplog and Rollover
 * `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1}`
@@ -2081,9 +2160,10 @@ Every message the device publishes carries a numeric **message id** `mid`
 (unique per message, starting at a random value on each boot). The cloud
 correlates its answers to it, which is what keeps late or reordered answers
 from being applied to the wrong request:
-* a `status` must carry the `mid` of the query it answers; only the answer
-  to the query the device is currently waiting for is acted on, and only
-  once. A late answer to an earlier query is ignored;
+* a `status` must carry the `mid` of the query it answers; only an answer
+  to a query of the wait the device is currently in is acted on, and only
+  once. A late answer to a query of an earlier wait (before the list was
+  last in sync) is ignored;
 * every `snapshot` chunk answering a `restore` must carry the `mid` of that
   `restore`; chunks of a superseded request are refused;
 * an `ack` names the `mid` of the `op` (or final `snapshot` chunk) it

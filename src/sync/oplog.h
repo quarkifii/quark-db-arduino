@@ -88,7 +88,11 @@ struct SyncListState {
   uint8_t state;
   long cloudSeq;     // last seq the cloud is known to have, -1 if unknown
   unsigned long queriedAt;       // millis() of the last query, to time out a missing answer
-  unsigned long queryMid;        // message id of the query whose answer is awaited
+  unsigned long queryMid;        // message id of the latest query whose answer is awaited (0 = none)
+  unsigned long queryFirstMid;   // message id of the first query since the list started waiting:
+                                 // an answer to any query from queryFirstMid to queryMid is accepted
+  uint8_t queryRetries;          // queries re-sent without an answer (backs off the next one)
+  bool queryFailed;              // the last query could not be published: retried by reportStatus()
   unsigned long restoreMid;      // message id of the restore request the chunks must carry
   unsigned long ackMid[__QUARKDB_SYNC_ACK_WINDOW__];  // recently published messages ...
   long ackSeq[__QUARKDB_SYNC_ACK_WINDOW__];           // ... and the seq each one carried
@@ -101,6 +105,12 @@ struct SyncListState {
   long restoreChunk; // next expected chunk index while restoring
   String restoreInst;
   long restoreSeq;
+  long restoreFromSeq;           // oplog entries after this are replayed on top of the restored
+                                 // copy: the local seq when the first restore attempt was made
+                                 // (or the cloud's seq for its own instance); -1 = none pending
+  bool restoreAuto;              // the pending restore was started by a status, not restoreFromCloud()
+  bool autoRestoreFailed;        // an automatic restore failed: not tried again until the next
+                                 // syncCloud() or restoreFromCloud()
   uint8_t restoreFormat;         // QUARKDB_SYNC_FORMAT_* of the local list, fixed at chunk 0
   long long restoreLastTs;       // timestamp lists: "_ts" of the last staged record
   bool used;

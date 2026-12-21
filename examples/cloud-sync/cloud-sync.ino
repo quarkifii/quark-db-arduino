@@ -84,9 +84,10 @@ void setup() {
   mqtt.setCallback(onMqttMessage);
 
   quarkDB.enableSync(&transport, syncConfig);
-  // This list may be rebuilt from the cloud copy if the flash was wiped or
-  // the list file was lost (the device remembers the instances it deleted
-  // on purpose, those are never restored)
+  // This list is rebuilt from the cloud copy if its file was lost (the cloud
+  // holds this list's own instance). A cloud copy of another instance, e.g.
+  // after the flash was wiped, is only restored with QUARK_RESTORE_FORCE;
+  // instances deleted on purpose are never restored
   QuarkListSyncOptions options;
   options.restore = QUARK_RESTORE_ON_MISMATCH;
   quarkDB.enableListSync("config", options);

@@ -194,8 +194,29 @@ TEST_F(CloudSyncTest, InstanceMismatchDefaultsToDeviceWins) {
   EXPECT_EQ(state("cfg"), "insync");
 }
 
-TEST_F(CloudSyncTest, InstanceMismatchWithRestoreOptionPullsCloudCopy) {
+TEST_F(CloudSyncTest, UnknownInstanceIsNotRestoredWithoutForce) {
+  // Every list has its own instance id: a cloud copy of another instance
+  // (a new list of the same name, another device, a wiped flash) does not
+  // overwrite the local list unless QUARK_RESTORE_FORCE is set
   config.restoreOnMismatch = true;
+  seedSynced("cfg");
+  connectAndSync();
+  clearPublished();
+  EXPECT_TRUE(cloudSends(statusJson("cfg", "cloud-inst", 50)));
+  ASSERT_EQ(types(), (std::vector<std::string>{"snapshot"}));
+  EXPECT_EQ(message(0)["inst"].as<std::string>(), inst("cfg"));
+  EXPECT_EQ(state("cfg"), "insync");
+  EXPECT_EQ(findNames("cfg", "{}"), (Names{"alice", "bob", "carol"}));
+  // and the list keeps syncing
+  clearPublished();
+  ASSERT_TRUE(add("cfg", R"({"name":"dave"})"));
+  ASSERT_EQ(types(), (std::vector<std::string>{"op"}));
+  EXPECT_EQ(message(0)["seq"].as<long>(), 4);
+  EXPECT_EQ(oplogLines("cfg").size(), 4u);
+}
+
+TEST_F(CloudSyncTest, InstanceMismatchWithForceRestorePullsCloudCopy) {
+  config.forceRestore = true;
   seedSynced("cfg");
   connectAndSync();
   clearPublished();
@@ -224,7 +245,7 @@ TEST_F(CloudSyncTest, InstanceMismatchWithRestoreOptionPullsCloudCopy) {
 }
 
 TEST_F(CloudSyncTest, PerListRestoreOptionOverridesGlobal) {
-  config.restoreOnMismatch = true;
+  config.forceRestore = true;
   ASSERT_TRUE(db.createList("never"));
   ASSERT_TRUE(db.createList("inherit"));
   ASSERT_TRUE(enableSync());
@@ -238,16 +259,21 @@ TEST_F(CloudSyncTest, PerListRestoreOptionOverridesGlobal) {
   EXPECT_TRUE(cloudSends(statusJson("inherit", "x", 1)));
   EXPECT_EQ(types(), (std::vector<std::string>{"snapshot", "restore"}));
 
-  config.restoreOnMismatch = false;
+  config.forceRestore = false;
   ASSERT_TRUE(enableSync());
   ASSERT_TRUE(db.createList("always"));
+  ASSERT_TRUE(db.createList("matching"));
   QuarkListSyncOptions always;
-  always.restore = QUARK_RESTORE_ON_MISMATCH;
+  always.restore = QUARK_RESTORE_FORCE;
   ASSERT_TRUE(db.enableListSync("always", always));
+  QuarkListSyncOptions matching;
+  matching.restore = QUARK_RESTORE_ON_MISMATCH;  // only its own instance is restored
+  ASSERT_TRUE(db.enableListSync("matching", matching));
   db.syncCloud();
   clearPublished();
   EXPECT_TRUE(cloudSends(statusJson("always", "x", 1)));
-  EXPECT_EQ(types(), (std::vector<std::string>{"restore"}));
+  EXPECT_TRUE(cloudSends(statusJson("matching", "x", 1)));
+  EXPECT_EQ(types(), (std::vector<std::string>{"restore", "snapshot"}));
 }
 
 TEST_F(CloudSyncTest, DropsFromRolloverSendSnapshotInsteadOfOps) {
@@ -549,17 +575,141 @@ TEST_F(CloudSyncTest, StatusMustCarryTheMidOfTheOpenQuery) {
   unsigned long secondQuery = mid(1);
   EXPECT_NE(secondQuery, firstQuery);
   clearPublished();
-  // the late answer to the first query must not be mistaken for the second
-  EXPECT_FALSE(cloudSends("{\"type\":\"status\",\"list\":\"cfg\",\"inst\":\"\",\"seq\":0,\"mid\":" + std::to_string(firstQuery) + "}"));
-  EXPECT_EQ(publishedCount(), 0u);
+  // a mid newer than every query sent is still refused
+  EXPECT_FALSE(cloudSends("{\"type\":\"status\",\"list\":\"cfg\",\"inst\":\"\",\"seq\":0,\"mid\":" + std::to_string(secondQuery + 1) + "}"));
   EXPECT_EQ(state("cfg"), "queried");
-  EXPECT_TRUE(cloudSends("{\"type\":\"status\",\"list\":\"cfg\",\"inst\":\"" + inst("cfg") + "\",\"seq\":3,\"mid\":" + std::to_string(secondQuery) + "}"));
+  // the late answer to the first query of the same wait is as good as the
+  // answer to the second: nothing but queries was published in between
+  EXPECT_TRUE(cloudSends("{\"type\":\"status\",\"list\":\"cfg\",\"inst\":\"" + inst("cfg") + "\",\"seq\":3,\"mid\":" + std::to_string(firstQuery) + "}"));
   ASSERT_EQ(types(), (std::vector<std::string>{"op"}));
   EXPECT_EQ(message(0)["seq"].as<long>(), 4);
-  // and the same answer delivered twice is acted on once
+  EXPECT_EQ(state("cfg"), "insync");
+  // the answer to the second query, or the same answer delivered twice, is acted on once
   clearPublished();
   EXPECT_FALSE(cloudSends("{\"type\":\"status\",\"list\":\"cfg\",\"inst\":\"" + inst("cfg") + "\",\"seq\":3,\"mid\":" + std::to_string(secondQuery) + "}"));
+  EXPECT_FALSE(cloudSends("{\"type\":\"status\",\"list\":\"cfg\",\"inst\":\"" + inst("cfg") + "\",\"seq\":3,\"mid\":" + std::to_string(firstQuery) + "}"));
   EXPECT_EQ(publishedCount(), 0u);
+}
+
+// Number of messages of the given type published so far
+static size_t countType(const std::vector<std::string>& all, const std::string& type) {
+  return static_cast<size_t>(std::count(all.begin(), all.end(), type));
+}
+
+TEST_F(CloudSyncTest, LostStatusIsQueriedAgainWithoutALocalChange) {
+  config.queryTimeoutMs = 10000;
+  seedSynced("cfg");
+  connectAndSync();
+  clearPublished();
+  // the answer was lost: nothing is written locally, reportStatus() in loop() asks again
+  // (the mock clock also runs in real time: "not yet" checks keep a margin)
+  advanceMillis(9900);
+  db.reportStatus();
+  EXPECT_EQ(countType(types(), "query"), 0u);
+  advanceMillis(100);
+  db.reportStatus();
+  ASSERT_EQ(countType(types(), "query"), 1u);
+  EXPECT_EQ(state("cfg"), "queried");
+  EXPECT_EQ(info("cfg")["queryRetries"].as<int>(), 1);
+  // each unanswered retry doubles the wait: 20 s, then 40 s, then 80 s at most
+  clearPublished();
+  advanceMillis(19900);
+  db.reportStatus();
+  EXPECT_EQ(countType(types(), "query"), 0u);
+  advanceMillis(100);
+  db.reportStatus();
+  EXPECT_EQ(countType(types(), "query"), 1u);
+  clearPublished();
+  advanceMillis(40000);
+  db.reportStatus();
+  EXPECT_EQ(countType(types(), "query"), 1u);
+  for (int i = 0; i < 3; i++) {
+    clearPublished();
+    advanceMillis(79900);
+    db.reportStatus();
+    EXPECT_EQ(countType(types(), "query"), 0u);
+    advanceMillis(100);
+    db.reportStatus();
+    EXPECT_EQ(countType(types(), "query"), 1u);  // capped at 8 x queryTimeoutMs
+  }
+  // the answer finally arrives: the list is in sync and the backoff is reset
+  clearPublished();
+  ASSERT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), 3)));
+  EXPECT_EQ(state("cfg"), "insync");
+  EXPECT_EQ(info("cfg")["queryRetries"].as<int>(), 0);
+  advanceMillis(1000000);
+  db.reportStatus();
+  EXPECT_EQ(countType(types(), "query"), 0u);  // in sync: nothing to ask
+}
+
+TEST_F(CloudSyncTest, NoRetryWhenQueryTimeoutIsZeroOrOffline) {
+  config.queryTimeoutMs = 0;
+  seedSynced("cfg");
+  connectAndSync();
+  clearPublished();
+  advanceMillis(10000000);
+  db.reportStatus();
+  EXPECT_EQ(countType(types(), "query"), 0u);
+  EXPECT_EQ(state("cfg"), "queried");
+
+  config.queryTimeoutMs = 10000;
+  ASSERT_TRUE(enableSync());
+  mqtt.disconnect();
+  clearPublished();
+  advanceMillis(10000);
+  db.reportStatus();
+  EXPECT_EQ(publishedCount(), 0u);
+}
+
+TEST_F(CloudSyncTest, AnswerToAQueryOfAnEarlierWaitIsIgnored) {
+  seedSynced("cfg");
+  connectAndSync();
+  unsigned long oldQuery = mid(0);
+  ASSERT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), 3)));
+  EXPECT_EQ(state("cfg"), "insync");
+  // reconnect: a new wait starts; ops may have been pushed since the old query
+  connectAndSync();
+  clearPublished();
+  EXPECT_FALSE(cloudSends("{\"type\":\"status\",\"list\":\"cfg\",\"inst\":\"\",\"seq\":0,\"mid\":" + std::to_string(oldQuery) + "}"));
+  EXPECT_EQ(publishedCount(), 0u);
+  EXPECT_EQ(state("cfg"), "queried");
+  EXPECT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), 3)));
+  EXPECT_EQ(state("cfg"), "insync");
+}
+
+TEST_F(CloudSyncTest, QueryThatCouldNotBePublishedIsRetried) {
+  config.queryTimeoutMs = 10000;
+  seedSynced("cfg");
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  mqtt.failNextPublishes(1);
+  EXPECT_EQ(db.syncCloud(), 0);
+  EXPECT_EQ(state("cfg"), "unknown");
+  clearPublished();
+  advanceMillis(9900);
+  db.reportStatus();
+  EXPECT_EQ(countType(types(), "query"), 0u);
+  advanceMillis(100);
+  db.reportStatus();
+  ASSERT_EQ(countType(types(), "query"), 1u);
+  EXPECT_EQ(state("cfg"), "queried");
+  ASSERT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), 3)));
+  EXPECT_EQ(state("cfg"), "insync");
+}
+
+TEST_F(CloudSyncTest, ATimedOutRestoreIsNotRetriedByReportStatus) {
+  config.restoreTimeoutMs = 5000;
+  config.queryTimeoutMs = 1000;
+  seedSynced("cfg");
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  ASSERT_EQ(db.restoreFromCloud("cfg"), 1);
+  clearPublished();
+  advanceMillis(5000);
+  db.reportStatus();
+  advanceMillis(5000);
+  db.reportStatus();
+  // a restore is never retried by itself (call restoreFromCloud() again)
+  EXPECT_EQ(countType(types(), "query"), 0u);
+  EXPECT_EQ(countType(types(), "restore"), 0u);
 }
 
 TEST_F(CloudSyncTest, SnapshotChunksMustCarryTheMidOfTheRestoreRequest) {
@@ -896,18 +1046,124 @@ TEST_F(CloudSyncTest, SnapshotChunkMustCarryInstanceAndObjects) {
   EXPECT_EQ(findNames("cfg", "{}"), (Names{"c1", "c2"}));
 }
 
-TEST_F(CloudSyncTest, RestoreReplacesChangesMadeWhileWaiting) {
+TEST_F(CloudSyncTest, ChangesMadeWhileARestoreIsPendingAreReplayedOnTheRestoredList) {
   seedSynced("cfg");
   mqtt.connect("esp-1");
   ASSERT_EQ(db.restoreFromCloud("cfg"), 1);
   clearPublished();
-  ASSERT_TRUE(add("cfg", R"({"name":"meanwhile"})"));
+  ASSERT_TRUE(add("cfg", R"({"name":"meanwhile","age":1})"));
+  ASSERT_TRUE(add("cfg", R"({"name":"gone","age":2})"));
+  JsonDocument upd;
+  deserializeJson(upd, R"({"name":"meanwhile","age":7})");
+  EXPECT_EQ(db.updateRecords("cfg", R"({"name":"meanwhile"})", upd.as<JsonObject>()), 1);
+  EXPECT_EQ(db.deleteRecords("cfg", R"({"name":"gone"})"), 1);
   EXPECT_EQ(publishedCount(), 0u);  // not pushed while a restore is pending
-  EXPECT_EQ(seq("cfg"), 4);
+  EXPECT_EQ(seq("cfg"), 7);
+  EXPECT_TRUE(cloudSends(snapshotJson("cfg", "x", 9, 0, true, R"([{"name":"c1","age":5}])")));
+  // the cloud copy, then the local changes applied to it in order
+  EXPECT_EQ(findNames("cfg", "{}"), (Names{"c1", "meanwhile"}));
+  JsonDocument m;
+  ASSERT_EQ(db.getRecords("cfg", R"({"name":"meanwhile"})", &m), 1);
+  EXPECT_EQ(m[0]["age"].as<int>(), 7);
+  EXPECT_EQ(inst("cfg"), "x");
+  EXPECT_EQ(state("cfg"), "insync");
+  // and they were published as ops of the adopted instance, after its seq
+  ASSERT_EQ(types(), (std::vector<std::string>{"op", "op", "op", "op"}));
+  std::vector<std::string> ops;
+  for (size_t i = 0; i < publishedCount(); i++) {
+    EXPECT_EQ(message(i)["inst"].as<std::string>(), "x");
+    EXPECT_EQ(message(i)["seq"].as<long>(), 10 + (long)i);
+    ops.push_back(message(i)["op"].as<std::string>());
+  }
+  EXPECT_EQ(ops, (std::vector<std::string>{"add", "add", "update", "delete"}));
+  EXPECT_EQ(seq("cfg"), 13);
+  EXPECT_EQ(pending("cfg"), 0);
+  EXPECT_EQ(oplogLines("cfg").size(), 4u);
+  EXPECT_FALSE(SPIFFS.exists("/__quarkdb__/cfg.rpl"));
+}
+
+TEST_F(CloudSyncTest, SnapshotWithoutSeqKeepsCountingAndAsksTheCloud) {
+  seedSynced("cfg");
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  ASSERT_EQ(db.restoreFromCloud("cfg"), 1);
+  clearPublished();
+  std::string chunk = "{\"type\":\"snapshot\",\"list\":\"cfg\",\"inst\":\"cloudX\",\"mid\":" + std::to_string(restoreMids["cfg"]) +
+                      ",\"i\":0,\"last\":true,\"docs\":[{\"name\":\"c1\"}],\"count\":1,\"crc\":" +
+                      std::to_string(crcOfDocs({"{\"name\":\"c1\"}"})) + "}";
+  ASSERT_TRUE(cloudSends(chunk));
+  EXPECT_EQ(findNames("cfg", "{}"), (Names{"c1"}));
+  EXPECT_EQ(inst("cfg"), "cloudX");
+  EXPECT_EQ(seq("cfg"), 3);  // not reset to 0
+  // the device does not know where the cloud is: it asks
+  ASSERT_EQ(types(), (std::vector<std::string>{"query"}));
+  EXPECT_EQ(message(0)["inst"].as<std::string>(), "cloudX");
+  EXPECT_EQ(state("cfg"), "queried");
+  // a change meanwhile waits for the answer instead of going out as seq 1
+  clearPublished();
+  ASSERT_TRUE(add("cfg", R"({"name":"after"})"));
+  EXPECT_EQ(publishedCount(), 0u);
+  // the cloud is ahead (seq 20): the device realigns it with a snapshot,
+  // which carries the change, and later ops continue from there
+  ASSERT_TRUE(cloudSends(statusJson("cfg", "cloudX", 20)));
+  ASSERT_EQ(types(), (std::vector<std::string>{"snapshot"}));
+  EXPECT_EQ(message(0)["docs"].size(), 2u);
+  EXPECT_EQ(state("cfg"), "insync");
+  clearPublished();
+  ASSERT_TRUE(add("cfg", R"({"name":"later"})"));
+  ASSERT_EQ(types(), (std::vector<std::string>{"op"}));
+  EXPECT_EQ(message(0)["seq"].as<long>(), 5);
+}
+
+TEST_F(CloudSyncTest, NothingIsReplayedWhenNoChangeWasMadeDuringTheRestore) {
+  seedSynced("cfg");
+  mqtt.connect("esp-1");
+  ASSERT_EQ(db.restoreFromCloud("cfg"), 1);
+  clearPublished();
   EXPECT_TRUE(cloudSends(snapshotJson("cfg", "x", 9, 0, true, R"([{"name":"c1"}])")));
   EXPECT_EQ(findNames("cfg", "{}"), (Names{"c1"}));
+  EXPECT_EQ(publishedCount(), 0u);
   EXPECT_EQ(seq("cfg"), 9);
-  EXPECT_EQ(pending("cfg"), 0);
+  EXPECT_FALSE(SPIFFS.exists(oplogPath("cfg").c_str()));
+}
+
+TEST_F(CloudSyncTest, ChangesMadeDuringAFailedRestoreStayInTheOplog) {
+  config.forceRestore = true;
+  config.restoreTimeoutMs = 5000;
+  seedSynced("cfg");
+  connectAndSync();
+  ASSERT_TRUE(cloudSends(statusJson("cfg", "other", 5)));
+  EXPECT_EQ(state("cfg"), "restoring");
+  ASSERT_TRUE(add("cfg", R"({"name":"meanwhile"})"));
+  // the cloud never sends the snapshot: the restore is abandoned and the
+  // list is not restored again by every change (no query/restore loop)
+  advanceMillis(5000);
+  clearPublished();
+  ASSERT_TRUE(add("cfg", R"({"name":"later"})"));
+  EXPECT_EQ(state("cfg"), "unknown");
+  EXPECT_EQ(countType(types(), "query"), 0u);
+  EXPECT_EQ(countType(types(), "restore"), 0u);
+  EXPECT_EQ(oplogLines("cfg").size(), 5u);  // nothing was lost
+  // the next connection tries once more; the snapshot now arrives and the
+  // waiting changes are replayed on it
+  connectAndSync();
+  ASSERT_TRUE(cloudSends(statusJson("cfg", "other", 5)));
+  EXPECT_EQ(state("cfg"), "restoring");
+  clearPublished();
+  ASSERT_TRUE(cloudSends(snapshotJson("cfg", "other", 5, 0, true, R"([{"name":"c1"}])")));
+  EXPECT_EQ(findNames("cfg", "{}"), (Names{"c1", "meanwhile", "later"}));
+  ASSERT_EQ(types(), (std::vector<std::string>{"op", "op"}));
+  EXPECT_EQ(message(0)["seq"].as<long>(), 6);
+}
+
+TEST_F(CloudSyncTest, ImportDuringAPendingRestoreCancelsIt) {
+  seedSynced("cfg");
+  ASSERT_TRUE(db.exportList("cfg", "/cfg-copy.jsonl", false));
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  ASSERT_EQ(db.restoreFromCloud("cfg"), 1);
+  ASSERT_TRUE(db.importList("cfg", "/cfg-copy.jsonl", false));
+  EXPECT_NE(state("cfg"), "restoring");
+  EXPECT_FALSE(cloudSends(snapshotJson("cfg", "x", 9, 0, true, R"([{"name":"c1"}])")));
+  EXPECT_EQ(findNames("cfg", "{}"), (Names{"alice", "bob", "carol"}));
 }
 
 TEST_F(CloudSyncTest, RestoreSurvivesPowerLossDuringInstall) {
@@ -941,7 +1197,7 @@ TEST_F(CloudSyncTest, RestoreStagingFailureAborts) {
 
 // ------------------------------------------------------------ drop list ----
 
-TEST_F(CloudSyncTest, DeleteListOnlinePublishesDropAndForgetsSyncState) {
+TEST_F(CloudSyncTest, DeleteListOnlinePublishesDropAndKeepsTheTombstoneUntilConfirmed) {
   seedSynced("cfg");
   std::string id = inst("cfg");
   connectAndSync();
@@ -954,8 +1210,37 @@ TEST_F(CloudSyncTest, DeleteListOnlinePublishesDropAndForgetsSyncState) {
   EXPECT_EQ(drop["list"].as<std::string>(), "cfg");
   EXPECT_EQ(drop["inst"].as<std::string>(), id);
   EXPECT_EQ(drop["seq"].as<long>(), 4);
-  EXPECT_TRUE(SPIFFS.paths().empty());
   EXPECT_FALSE(db.isListSyncEnabled("cfg"));
+  // the deleted id is remembered until the cloud shows it no longer holds it
+  EXPECT_EQ(SPIFFS.paths(), (std::vector<std::string>{syncPath("cfg")}));
+  EXPECT_EQ(info("cfg")["history"].as<std::string>(), id);
+  // a list created again meanwhile is never overwritten by the deleted copy, even forced
+  config.forceRestore = true;
+  ASSERT_TRUE(enableSync());
+  ASSERT_TRUE(db.createList("cfg"));
+  ASSERT_TRUE(db.enableListSync("cfg"));
+  ASSERT_TRUE(add("cfg", R"({"name":"new"})"));
+  connectAndSync();
+  clearPublished();
+  EXPECT_TRUE(cloudSends(statusJson("cfg", id, 3)));  // the cloud did not apply the drop yet
+  ASSERT_EQ(types(), (std::vector<std::string>{"snapshot"}));
+  EXPECT_EQ(findNames("cfg", "{}"), (Names{"new"}));
+  EXPECT_EQ(info("cfg")["history"].as<std::string>(), "");
+}
+
+TEST_F(CloudSyncTest, TombstoneOfADroppedListGoesOnceTheCloudHasNoCopy) {
+  seedSynced("cfg");
+  connectAndSync();
+  ASSERT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), 3)));
+  ASSERT_TRUE(db.deleteList("cfg"));  // drop sent
+  clearPublished();
+  EXPECT_EQ(connectAndSync(), 1);     // the tombstone asks once more
+  EXPECT_EQ(message(0)["inst"].as<std::string>(), "");
+  EXPECT_TRUE(cloudSends(statusJson("cfg", "", 0)));
+  EXPECT_TRUE(SPIFFS.paths().empty());
+  clearPublished();
+  EXPECT_EQ(connectAndSync(), 0);
+  EXPECT_EQ(publishedCount(), 0u);
 }
 
 TEST_F(CloudSyncTest, TombstoneIsResolvedByNextSyncCloud) {
@@ -974,6 +1259,11 @@ TEST_F(CloudSyncTest, TombstoneIsResolvedByNextSyncCloud) {
   EXPECT_EQ(message(0)["op"].as<std::string>(), "drop");
   EXPECT_EQ(message(0)["inst"].as<std::string>(), id);
   EXPECT_EQ(message(0)["seq"].as<long>(), 4);
+  // kept until the cloud confirms it holds none of the deleted ids
+  EXPECT_EQ(SPIFFS.paths(), (std::vector<std::string>{syncPath("cfg")}));
+  clearPublished();
+  EXPECT_EQ(connectAndSync(), 1);
+  EXPECT_TRUE(cloudSends(statusJson("cfg", "", 0)));
   EXPECT_TRUE(SPIFFS.paths().empty());
   clearPublished();
   EXPECT_EQ(connectAndSync(), 0);
@@ -996,6 +1286,10 @@ TEST_F(CloudSyncTest, TombstoneDropsOnlyAnInstanceItDeleted) {
   ASSERT_EQ(types(), (std::vector<std::string>{"op"}));
   EXPECT_EQ(message(0)["op"].as<std::string>(), "drop");
   EXPECT_EQ(message(0)["inst"].as<std::string>(), first);
+  EXPECT_EQ(SPIFFS.paths(), (std::vector<std::string>{syncPath("cfg")}));
+  clearPublished();
+  connectAndSync();
+  EXPECT_TRUE(cloudSends(statusJson("cfg", "", 0)));  // the cloud applied the drop
   EXPECT_TRUE(SPIFFS.paths().empty());
 
   // cloud holds something this device never created: left alone, tombstone cleared
@@ -1020,7 +1314,7 @@ TEST_F(CloudSyncTest, TombstoneDropsOnlyAnInstanceItDeleted) {
 }
 
 TEST_F(CloudSyncTest, DeletedInstancesAreNeverRestoredEvenWhenAllowed) {
-  config.restoreOnMismatch = true;
+  config.forceRestore = true;
   // three incarnations while offline, the cloud only ever saw the first
   seedSynced("cfg");
   std::string first = inst("cfg");
@@ -1058,7 +1352,7 @@ TEST_F(CloudSyncTest, DeletedInstancesAreNeverRestoredEvenWhenAllowed) {
   clearPublished();
   EXPECT_TRUE(cloudSends(statusJson("cfg", third, 4)));
   EXPECT_EQ(types(), (std::vector<std::string>{"snapshot"}));
-  // an instance the device never knew follows the restore option as usual
+  // an instance the device never knew is restored, as forced
   db.syncCloud();
   clearPublished();
   EXPECT_TRUE(cloudSends(statusJson("cfg", "never-seen", 1)));
@@ -1082,10 +1376,15 @@ TEST_F(CloudSyncTest, LostListIsRestoredFromTheCloudWhenAllowed) {
   // same instance, but the device knows its copy is not the original: pull
   EXPECT_TRUE(cloudSends(statusJson("cfg", id, 3)));
   ASSERT_EQ(types(), (std::vector<std::string>{"restore"}));
+  clearPublished();
   EXPECT_TRUE(cloudSends(snapshotJson("cfg", id, 3, 0, true, R"([{"name":"alice","age":30},{"name":"bob","age":43},{"name":"carol","age":46}])")));
-  EXPECT_EQ(findNames("cfg", "{}"), (Names{"alice", "bob", "carol"}));
+  // the backup, plus the change made after the loss that the cloud never got
+  EXPECT_EQ(findNames("cfg", "{}"), (Names{"alice", "bob", "carol", "after-loss"}));
   EXPECT_FALSE(info("cfg")["lost"].as<bool>());
-  EXPECT_EQ(seq("cfg"), 3);
+  ASSERT_EQ(types(), (std::vector<std::string>{"op"}));
+  EXPECT_EQ(message(0)["seq"].as<long>(), 4);
+  EXPECT_EQ(message(0)["doc"]["name"].as<std::string>(), "after-loss");
+  EXPECT_EQ(seq("cfg"), 4);
   EXPECT_EQ(state("cfg"), "insync");
 }
 
@@ -1480,7 +1779,7 @@ TEST_F(CloudSyncTest, OneQueryGetsAtMostOneAnswerActedOn) {
 TEST_F(CloudSyncTest, UnsolicitedStatusDoesNotMakeAQueriedListSkipItsAnswer) {
   // The only status acted on is the one answering the open query, and it
   // is acted on once: a tombstone or restore cannot be triggered twice.
-  config.restoreOnMismatch = true;
+  config.forceRestore = true;
   seedSynced("cfg");
   connectAndSync();
   clearPublished();

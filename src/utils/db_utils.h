@@ -77,6 +77,8 @@ class DBUtils {
     String getSyncMetaFileName(String listName);
     String getOplogFileName(String listName);
     String getRestoreFileName(String listName);
+    // Local changes waiting to be replayed on top of a restored list
+    String getReplayFileName(String listName);
     // Random id identifying one incarnation of a list to the cloud
     String generateInstanceId();
     // 32 bit value from the hardware random source

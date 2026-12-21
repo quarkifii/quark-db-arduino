@@ -387,6 +387,10 @@ String DBUtils::getRestoreFileName(String listName) {
   return "/__quarkdb__/" + listName + ".rst";
 }
 
+String DBUtils::getReplayFileName(String listName) {
+  return "/__quarkdb__/" + listName + ".rpl";
+}
+
 // Hex id from the hardware random source plus uptime and a counter, so two
 // lists created in the same run or the same list created on two boots differ
 String DBUtils::generateInstanceId() {
