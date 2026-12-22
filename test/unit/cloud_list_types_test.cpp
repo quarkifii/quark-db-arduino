@@ -109,6 +109,46 @@ class CloudListTypesTest : public CloudSyncTest {
     ASSERT_EQ(db.restoreFromCloud(list), 1);
     ASSERT_EQ(state(list), "restoring");
   }
+  // Snapshot helper that also sets "ts":true when the cloud copy is a timestamp list
+  std::string typedSnapshotJson(const std::string& list, const std::string& inst, long seq,
+                                const std::vector<std::string>& docs, Form form) {
+    std::string msg = snapshotJson(list, inst, seq, 0, true, array(docs));
+    if (form == Form::Timestamp) {
+      msg.pop_back();
+      msg += R"(,"ts":true})";
+    }
+    return msg;
+  }
+  struct BackedUpList {
+    std::string inst;
+    long seq = 0;
+    std::vector<std::string> docs;
+    Names names;
+    std::string file;
+  };
+  // Creates, seeds, and syncs "data" of `form` to an empty cloud
+  BackedUpList backupList(Form form, bool ascending = false) {
+    createList("data", form);
+    EXPECT_TRUE(enableSync());
+    EXPECT_TRUE(db.enableListSync("data"));
+    if (ascending) {
+      EXPECT_TRUE(add("data", R"({"_ts":1000,"name":"a"})"));
+      EXPECT_TRUE(add("data", R"({"_ts":2000,"name":"b"})"));
+      EXPECT_TRUE(add("data", R"({"_ts":3000,"name":"c"})"));
+    } else {
+      addThree("data");
+    }
+    EXPECT_EQ(connectAndSync(), 1);
+    EXPECT_TRUE(cloudSends(statusJson("data", "", 0)));
+    EXPECT_EQ(state("data"), "insync");
+    BackedUpList out;
+    out.inst = inst("data");
+    out.seq = seq("data");
+    out.docs = snapshotDocs("data");
+    out.names = findNames("data", "{}");
+    out.file = SPIFFS.readRaw(listPath("data"));
+    return out;
+  }
   std::vector<std::string> opsOf(const std::string& list) {
     std::vector<std::string> ops;
     for (auto& line : oplogLines(list)) {
@@ -364,6 +404,81 @@ TEST_P(CloudListTypesRoundTrip, WipedListIsRestoredInItsOwnForm) {
   auto ops = opsOf("data");
   EXPECT_EQ(ops, (std::vector<std::string>{"add", "add"}));
   EXPECT_EQ(seq("data"), cloudSeqValue + 2);
+}
+
+// Runtime SPIFFS format without rebooting or recreating the list: RAM oplog
+// state still exists so restoreFromCloud() sends a restore request, and the
+// restored list is expected to keep its original form when the cloud replies
+// (currently fails for Compact and Timestamp because listFormat() reads the
+// wiped flash and resets them to jsonl).
+TEST_P(CloudListTypesRoundTrip, RuntimeFormatWithoutRebootRestoresSameTypeWithoutCreatingList) {
+  const Form form = GetParam();
+  const BackedUpList cloud = backupList(form);
+  ASSERT_EQ(cloud.docs.size(), 3u);
+
+  // Format SPIFFS at runtime without calling db.init() or createList()
+  SPIFFS.reset();
+  clearPublished();
+  ASSERT_EQ(db.restoreFromCloud("data"), 1);
+  ASSERT_EQ(state("data"), "restoring");
+  ASSERT_TRUE(cloudSends(typedSnapshotJson("data", cloud.inst, cloud.seq, cloud.docs, form)));
+
+  EXPECT_EQ(state("data"), "insync");
+  EXPECT_EQ(findNames("data", "{}"), cloud.names);
+  EXPECT_EQ(db.isTimestampList("data"), form == Form::Timestamp);
+  EXPECT_EQ(SPIFFS.readRaw(listPath("data")).compare(0, 6, compactHeader()) == 0, form == Form::Compact);
+  EXPECT_EQ(SPIFFS.readRaw(listPath("data")), cloud.file);
+}
+
+// Flash formatted and device rebooted without creating the list first: RAM
+// oplog state is gone and no list/sync files exist, so sync starts for 0 lists
+// and restoreFromCloud() returns -1.
+TEST_P(CloudListTypesRoundTrip, FormattedAndRebootedWithoutCreateListCannotRestore) {
+  const Form form = GetParam();
+  backupList(form);
+
+  SPIFFS.reset();
+  ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+  ASSERT_TRUE(enableSync());
+
+  EXPECT_EQ(db.syncCloud(), 0);
+  EXPECT_FALSE(db.enableListSync("data"));
+  EXPECT_FALSE(db.isListSyncEnabled("data"));
+  EXPECT_EQ(db.restoreFromCloud("data"), -1);
+}
+
+// Flash formatted and device rebooted, then the sketch recreates the list with
+// a different type before restoring from cloud: the restored list keeps the
+// newly created local type rather than reverting to the backed-up type.
+TEST_P(CloudListTypesRoundTrip, FormattedAndRebootedWithChangedListTypeKeepsNewTypeOnRestore) {
+  const Form originalForm = GetParam();
+  const BackedUpList cloud = backupList(originalForm, /*ascending=*/true);
+  ASSERT_EQ(cloud.docs.size(), 3u);
+
+  for (Form nextForm : {Form::Json, Form::Compact, Form::Timestamp}) {
+    if (nextForm == originalForm) continue;
+    SCOPED_TRACE(std::string(formName(originalForm)) + " -> " + formName(nextForm));
+
+    SPIFFS.reset();
+    mqtt.reset();
+    mqtt.setBufferSize(4096);
+    ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+    ASSERT_TRUE(enableSync());
+    ASSERT_TRUE(mqtt.connect("esp-1"));
+
+    createList("data", nextForm);
+    ASSERT_TRUE(db.enableListSync("data"));
+    clearPublished();
+    ASSERT_EQ(db.restoreFromCloud("data"), 1);
+    ASSERT_EQ(state("data"), "restoring");
+    ASSERT_TRUE(cloudSends(typedSnapshotJson("data", cloud.inst, cloud.seq, cloud.docs, originalForm)));
+
+    EXPECT_EQ(state("data"), "insync");
+    EXPECT_EQ(db.getRecordCount("data"), 3);
+    EXPECT_EQ(findNames("data", "{}"), cloud.names);
+    EXPECT_EQ(db.isTimestampList("data"), nextForm == Form::Timestamp);
+    EXPECT_EQ(SPIFFS.readRaw(listPath("data")).compare(0, 6, compactHeader()) == 0, nextForm == Form::Compact);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(CloudListTypes, CloudListTypesRoundTrip,
