@@ -47,10 +47,10 @@ class DBTimestampListWriter : public DBBaseListWriter {
     bool prepareRecord(String listName, JsonObject document, DBRecordLine* record) override;
     // Sorts the records, then merges them into the file in one pass
     int addRecords(String listName, DBRecordLine* records, int count) override;
-    int addRecords(String listName, DBRecordLine* records, int count, DBWriteListener* listener);
+    int addRecords(String listName, DBRecordLine* records, int count, DBWriteListener* listener, int maxRecordSize = 0);
     // Without "_ts" every match keeps its own "_ts"; with "_ts" the single
     // match moves to it
-    int updateRecords(String listName, JsonDocument* filterDoc, JsonObject* updateObject) override;
+    int updateRecords(String listName, JsonDocument* filterDoc, JsonObject* updateObject, DBRowIds* ids) override;
   protected:
     void replacementLine(JsonObject* updateObject, long long lineTimestamp, String* line) override;
     bool commitRewrite(String listName, bool writeOk, bool changed, int newCount, long long newLast) override;
@@ -59,7 +59,7 @@ class DBTimestampListWriter : public DBBaseListWriter {
     bool listState(String listName, int* count, long long* lastTimestamp, size_t* fileSize, bool* needsNewline);
     void sortAndDeduplicate(DBRecordLine* records, int* count);
     int mergeRecords(String listName, DBRecordLine* records, int count, DBWriteListener* listener);
-    int moveMatch(String listName, JsonDocument* filterDoc, const DBRecordLine& record);
+    int moveMatch(String listName, JsonDocument* filterDoc, const DBRecordLine& record, DBRowIds* ids);
 };
 
 #endif

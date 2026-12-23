@@ -31,8 +31,14 @@ class DBWriteListener {
   public:
     virtual ~DBWriteListener() {}
     virtual void onRecordAdded(const String& listName, const String& docJson) = 0;
-    virtual void onRecordsUpdated(const String& listName, const String& selectorJson, const String& docJson, int count) = 0;
-    virtual void onRecordsDeleted(const String& listName, const String& selectorJson, int count) = 0;
+    // rowIds selects the changed records by id for the cloud, "" if some had
+    // none (see row_ids.h); selectorJson is the selector the change was made with
+    virtual void onRecordsUpdated(const String& listName, const String& rowIds, const String& selectorJson, const String& docJson, int count) = 0;
+    virtual void onRecordsDeleted(const String& listName, const String& rowIds, const String& selectorJson, int count) = 0;
+    // Next free record id of a list, 0 if its records are not numbered
+    virtual long nextRowId(const String& /*listName*/) { return 0; }
+    // The next count ids are about to be stored and must never be given out again
+    virtual void useRowIds(const String& /*listName*/, int /*count*/) {}
     virtual void onListDeleted(const String& listName) = 0;
     virtual void onListCreated(const String& listName) = 0;
     // The whole content of an existing or new list was replaced at once

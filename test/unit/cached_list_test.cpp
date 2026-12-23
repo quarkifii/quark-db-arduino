@@ -1173,7 +1173,7 @@ TEST_F(CachedListTest, ImportListAndImportAllClearCache) {
 
 class CachedCloudSyncTest : public CloudSyncTest {};
 
-TEST_F(CachedCloudSyncTest, RestoreFromCloudClearsCacheAndMarker) {
+TEST_F(CachedCloudSyncTest, RestoreFromCloudReloadsCacheAndKeepsItEnabled) {
   ASSERT_TRUE(db.createList("notes"));
   ASSERT_TRUE(add("notes", R"({"name":"local1"})"));
   ASSERT_TRUE(db.enableCachedList("notes"));
@@ -1187,10 +1187,32 @@ TEST_F(CachedCloudSyncTest, RestoreFromCloudClearsCacheAndMarker) {
   EXPECT_EQ(db.restoreFromCloud("notes"), 1);
   cloudSends(snapshotJson("notes", inst("notes").c_str(), 4, 0, true, R"([{"name":"cloud1"},{"name":"cloud2"}])"));
 
+  // the old memory copy is dropped, the setting is kept
   EXPECT_FALSE(db.isListCached("notes"));
-  EXPECT_FALSE(db.isCachedListEnabled("notes"));
-  EXPECT_FALSE(SPIFFS.exists(cachePath("notes").c_str()));
+  EXPECT_TRUE(db.isCachedListEnabled("notes"));
+  EXPECT_TRUE(SPIFFS.exists(cachePath("notes").c_str()));
   EXPECT_EQ(db.getCachedListCount(), 0);
-  EXPECT_EQ(db.getRecordCount("notes"), 2);
+  // the next access loads the restored records
   EXPECT_EQ(findNames("notes", "{}"), (Names{"cloud1", "cloud2"}));
+  EXPECT_TRUE(db.isListCached("notes"));
+  EXPECT_EQ(db.getRecordCount("notes"), 2);
+}
+
+// Flash formatted while running: the restored list is still cached, also
+// after the next reset
+TEST_F(CachedCloudSyncTest, RestoreAfterRuntimeFormatWritesTheCacheMarkerAgain) {
+  ASSERT_TRUE(db.createList("notes"));
+  ASSERT_TRUE(add("notes", R"({"name":"local1"})"));
+  ASSERT_TRUE(db.enableCachedList("notes"));
+  ASSERT_TRUE(enableSync());
+  ASSERT_TRUE(db.enableListSync("notes"));
+  ASSERT_EQ(connectAndSync(), 1);
+  SPIFFS.reset();
+  ASSERT_EQ(db.restoreFromCloud("notes"), 1);
+  ASSERT_TRUE(cloudSends(snapshotJson("notes", "c1", 4, 0, true, R"([{"name":"cloud1"}])")));
+  EXPECT_EQ(findNames("notes", "{}"), (Names{"cloud1"}));
+  EXPECT_TRUE(SPIFFS.exists(cachePath("notes").c_str()));
+  mqtt.disconnect();
+  reboot();
+  EXPECT_TRUE(db.isCachedListEnabled("notes"));
 }

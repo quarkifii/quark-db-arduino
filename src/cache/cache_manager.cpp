@@ -161,6 +161,21 @@ DBCacheManager::CachedList* DBCacheManager::findOrRestore(const String& listName
   return registerList(listName);
 }
 
+// Creates the marker file of a list unless it exists
+bool DBCacheManager::writeMarker(const String& listName) {
+  String markerFileName = dbUtils->getCacheMarkerFileName(listName);
+  if (SPIFFS.exists(markerFileName)) {
+    return true;
+  }
+  File marker = SPIFFS.open(markerFileName, "w");
+  if (!marker) {
+    Serial.println("ERROR:Could not persist cache setting ->" + listName);
+    return false;
+  }
+  marker.close();
+  return true;
+}
+
 // Enables the cache of an existing list, persists that with a marker file
 // and loads the list when it fits. A list that does not fit yet stays
 // enabled and is loaded by a later access.
@@ -178,14 +193,8 @@ bool DBCacheManager::enableList(String listName) {
     Serial.println("ERROR:Cache is only supported for plain JSON lists ->" + listName);
     return false;
   }
-  String markerFileName = dbUtils->getCacheMarkerFileName(listName);
-  if (!SPIFFS.exists(markerFileName)) {
-    File marker = SPIFFS.open(markerFileName, "w");
-    if (!marker) {
-      Serial.println("ERROR:Could not persist cache setting ->" + listName);
-      return false;
-    }
-    marker.close();
+  if (!writeMarker(listName)) {
+    return false;
   }
   CachedList* list = registerList(listName);
   if (!list->loaded) {
@@ -266,6 +275,16 @@ void DBCacheManager::removeList(String listName) {
       lists.erase(lists.begin() + i);
       return;
     }
+  }
+}
+
+// Writes the marker file of an enabled list again if it was lost with the
+// list (flash formatted while running), so the setting survives a reset.
+// Lists whose cache is not enabled are left alone.
+void DBCacheManager::restoreMarker(String listName) {
+  listName.trim();
+  if (find(listName) != NULL) {
+    writeMarker(listName);
   }
 }
 
@@ -385,6 +404,7 @@ int DBCacheManager::getRecords(String listName, JsonObject filter, JsonDocument*
         Serial.println("Not enough size or incorrect json document");
         return -1;
       }
+      results[results.size() - 1].remove(__QUARKDB_ROW_ID_KEY__);
     }
   }
   return rowCount;

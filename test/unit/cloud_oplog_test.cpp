@@ -173,10 +173,10 @@ TEST_F(CloudOplogTest, EveryWriteAppendsAnEntryWithSequenceAndType) {
   EXPECT_EQ(db.deleteRecords("cfg", R"({"name":"bob"})"), 1);
   auto lines = oplogLines("cfg");
   ASSERT_EQ(lines.size(), 4u);
-  EXPECT_EQ(lines[0], R"({"seq":1,"op":"add","doc":{"name":"alice","age":30}})");
-  EXPECT_EQ(lines[1], R"({"seq":2,"op":"add","doc":{"name":"bob","age":43}})");
-  EXPECT_EQ(lines[2], R"({"seq":3,"op":"update","sel":{"age":30},"doc":{"name":"alice","age":31},"n":1})");
-  EXPECT_EQ(lines[3], R"({"seq":4,"op":"delete","sel":{"name":"bob"},"n":1})");
+  EXPECT_EQ(lines[0], R"({"seq":1,"op":"add","doc":{"name":"alice","age":30,"_idx":1}})");
+  EXPECT_EQ(lines[1], R"({"seq":2,"op":"add","doc":{"name":"bob","age":43,"_idx":2}})");
+  EXPECT_EQ(lines[2], R"({"seq":3,"op":"update","sel":{"_idx":{"$in":[1]}},"doc":{"name":"alice","age":31},"n":1,"q":{"age":30}})");
+  EXPECT_EQ(lines[3], R"({"seq":4,"op":"delete","sel":{"_idx":{"$in":[2]}},"n":1,"q":{"name":"bob"}})");
   EXPECT_EQ(seq("cfg"), 4);
   EXPECT_EQ(pending("cfg"), 4);
   EXPECT_EQ(db.getRecordCount("cfg"), 1);
@@ -187,7 +187,7 @@ TEST_F(CloudOplogTest, SelectorIsStoredCanonically) {
   ASSERT_TRUE(db.enableListSync("cfg"));
   ASSERT_TRUE(add("cfg", R"({"age":30})"));
   EXPECT_EQ(db.deleteRecords("cfg", "{ \"age\" :\n 30 }"), 1);
-  EXPECT_EQ(oplogLines("cfg")[1], R"({"seq":2,"op":"delete","sel":{"age":30},"n":1})");
+  EXPECT_EQ(oplogLines("cfg")[1], R"({"seq":2,"op":"delete","sel":{"_idx":{"$in":[1]}},"n":1,"q":{"age":30}})");
 }
 
 TEST_F(CloudOplogTest, NoOpWritesAreNotLogged) {
@@ -209,8 +209,8 @@ TEST_F(CloudOplogTest, MultiMatchWritesRecordTheCount) {
   EXPECT_EQ(db.deleteRecords("cfg", "{}"), 3);
   auto lines = oplogLines("cfg");
   ASSERT_EQ(lines.size(), 5u);
-  EXPECT_EQ(lines[3], R"({"seq":4,"op":"update","sel":{"age":{"$gt":40}},"doc":{"name":"senior"},"n":2})");
-  EXPECT_EQ(lines[4], R"({"seq":5,"op":"delete","sel":{},"n":3})");
+  EXPECT_EQ(lines[3], R"({"seq":4,"op":"update","sel":{"_idx":{"$in":[2,3]}},"doc":{"name":"senior"},"n":2,"q":{"age":{"$gt":40}}})");
+  EXPECT_EQ(lines[4], R"({"seq":5,"op":"delete","sel":{"_idx":{"$in":[1,2,3]}},"n":3,"q":{}})");
 }
 
 TEST_F(CloudOplogTest, CliWritesAreLoggedToo) {
@@ -221,9 +221,9 @@ TEST_F(CloudOplogTest, CliWritesAreLoggedToo) {
   cli("QUARKDB>db.cfg.delete({\"age\":31})");
   auto lines = oplogLines("cfg");
   ASSERT_EQ(lines.size(), 3u);
-  EXPECT_EQ(lines[0], R"({"seq":1,"op":"add","doc":{"name":"alice","age":30}})");
-  EXPECT_EQ(lines[1], R"({"seq":2,"op":"update","sel":{"age":30},"doc":{"age":31,"name":"ann"},"n":1})");
-  EXPECT_EQ(lines[2], R"({"seq":3,"op":"delete","sel":{"age":31},"n":1})");
+  EXPECT_EQ(lines[0], R"({"seq":1,"op":"add","doc":{"name":"alice","age":30,"_idx":1}})");
+  EXPECT_EQ(lines[1], R"({"seq":2,"op":"update","sel":{"_idx":{"$in":[1]}},"doc":{"age":31,"name":"ann"},"n":1,"q":{"age":30}})");
+  EXPECT_EQ(lines[2], R"({"seq":3,"op":"delete","sel":{"_idx":{"$in":[1]}},"n":1,"q":{"age":31}})");
 }
 
 TEST_F(CloudOplogTest, ListsHaveIndependentLogs) {
@@ -236,7 +236,7 @@ TEST_F(CloudOplogTest, ListsHaveIndependentLogs) {
   ASSERT_TRUE(add("b", R"({"y":1})"));
   EXPECT_EQ(seq("a"), 2);
   EXPECT_EQ(seq("b"), 1);
-  EXPECT_EQ(oplogLines("b")[0], R"({"seq":1,"op":"add","doc":{"y":1}})");
+  EXPECT_EQ(oplogLines("b")[0], R"({"seq":1,"op":"add","doc":{"y":1,"_idx":1}})");
 }
 
 TEST_F(CloudOplogTest, MetadataFilesAreNotListsForShowLists) {
@@ -259,7 +259,9 @@ TEST_F(CloudOplogTest, SyncStateSurvivesReboot) {
   ASSERT_TRUE(add("cfg", R"({"name":"dave"})"));
   EXPECT_EQ(seq("cfg"), 4);
   EXPECT_EQ(oplogLines("cfg").size(), 4u);
-  EXPECT_EQ(oplogLines("cfg")[3], R"({"seq":4,"op":"add","doc":{"name":"dave"}})");
+  // The ids reserved before the reboot are skipped, not used twice
+  EXPECT_EQ(oplogLines("cfg")[3], "{\"seq\":4,\"op\":\"add\",\"doc\":{\"name\":\"dave\",\"_idx\":" +
+                                      std::to_string(2 + __QUARKDB_SYNC_ROW_ID_STEP__) + "}}");
 }
 
 TEST_F(CloudOplogTest, EnableListSyncAfterRebootIsIdempotent) {
@@ -279,7 +281,7 @@ TEST_F(CloudOplogTest, SequenceIsReconciledFromOplogAfterPowerLossBeforeMetadata
   reboot();
   EXPECT_EQ(seq("cfg"), 3);
   ASSERT_TRUE(add("cfg", R"({"name":"dave"})"));
-  EXPECT_EQ(oplogLines("cfg")[3], R"({"seq":4,"op":"add","doc":{"name":"dave"}})");
+  EXPECT_EQ(oplogLines("cfg")[3], R"({"seq":4,"op":"add","doc":{"name":"dave","_idx":4}})");
 }
 
 TEST_F(CloudOplogTest, MetadataSequenceIsRefreshedPeriodicallyAndReconciledFromOplog) {
@@ -291,14 +293,14 @@ TEST_F(CloudOplogTest, MetadataSequenceIsRefreshedPeriodicallyAndReconciledFromO
     return meta["seq"].as<long>();
   };
   for (int i = 1; i < __QUARKDB_SYNC_META_SAVE_EVERY__; i++) ASSERT_TRUE(add("cfg", R"({"v":1})"));
-  EXPECT_EQ(metaSeq(), 0);  // no metadata rewrite per change
+  EXPECT_EQ(metaSeq(), 0);  // no metadata rewrite per change (one, for the ids, before the first)
   EXPECT_EQ(seq("cfg"), __QUARKDB_SYNC_META_SAVE_EVERY__ - 1);
   reboot();
   EXPECT_EQ(seq("cfg"), __QUARKDB_SYNC_META_SAVE_EVERY__ - 1);  // reconciled from the oplog
   ASSERT_TRUE(add("cfg", R"({"v":1})"));
   EXPECT_EQ(metaSeq(), __QUARKDB_SYNC_META_SAVE_EVERY__);
   ASSERT_TRUE(add("cfg", R"({"v":1})"));
-  EXPECT_EQ(oplogLines("cfg").back(), "{\"seq\":" + std::to_string(__QUARKDB_SYNC_META_SAVE_EVERY__ + 1) + ",\"op\":\"add\",\"doc\":{\"v\":1}}");
+  EXPECT_EQ(oplogLines("cfg").back().find("{\"seq\":" + std::to_string(__QUARKDB_SYNC_META_SAVE_EVERY__ + 1) + ",\"op\":\"add\",\"doc\":{\"v\":1,"), 0u);
 }
 
 TEST_F(CloudOplogTest, SkippedEntryPersistsItsSequenceNumber) {
@@ -353,7 +355,7 @@ TEST_F(CloudOplogTest, OplogIsCappedAndDropsOldestEntries) {
   ASSERT_FALSE(lines.empty());
   EXPECT_LT(lines.size(), 10u);
   // newest entries are kept, oldest dropped, and every kept line is whole
-  EXPECT_EQ(lines.back(), R"({"seq":10,"op":"add","doc":{"v":9}})");
+  EXPECT_EQ(lines.back(), R"({"seq":10,"op":"add","doc":{"v":9,"_idx":10}})");
   long expected = 10 - (long)lines.size() + 1;
   for (auto& line : lines) {
     EXPECT_EQ(DBOplog::parseSeq(String(line)), expected++);

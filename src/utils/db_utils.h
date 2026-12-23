@@ -45,6 +45,9 @@
 // Root level key holding the record timestamp (epoch milliseconds) in a
 // timestamp enabled list
 #define __QUARKDB_TS_KEY__  "_ts"
+// Reserved root level key: the id of a record in a list with cloud backup
+// (see writer/row_ids.h). Never part of query results or exports
+#define __QUARKDB_ROW_ID_KEY__  "_idx"
 // Largest accepted "_ts" value: 2^53 - 1, the largest integer JSON tooling
 // (JavaScript, doubles) represents exactly. Far beyond any epoch millisecond.
 #define __QUARKDB_TS_MAX_VALUE__  9007199254740991LL

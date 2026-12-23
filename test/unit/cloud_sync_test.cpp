@@ -139,15 +139,17 @@ TEST_F(CloudSyncTest, OpMessagesCarryEveryOperationType) {
   ASSERT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), 0)));
   ASSERT_EQ(types(), (std::vector<std::string>{"op", "op", "op"}));
   EXPECT_EQ(payload(0), "{\"__quarkdb__msg__\":true,\"type\":\"op\",\"list\":\"cfg\",\"inst\":\"" + inst("cfg") + "\",\"mid\":" +
-    std::to_string(mid(0)) + ",\"seq\":1,\"op\":\"add\",\"doc\":{\"name\":\"alice\",\"age\":30}}");
+    std::to_string(mid(0)) + ",\"seq\":1,\"op\":\"add\",\"doc\":{\"name\":\"alice\",\"age\":30,\"_idx\":1}}");
   JsonDocument upd = message(1);
   EXPECT_EQ(upd["op"].as<std::string>(), "update");
-  EXPECT_EQ(upd["sel"]["age"].as<int>(), 30);
+  EXPECT_EQ(upd["sel"].as<std::string>(), R"({"_idx":{"$in":[1]}})");
+  EXPECT_FALSE(upd["q"].is<JsonObject>()) << "the data selector stays on the device";
   EXPECT_EQ(upd["doc"]["age"].as<int>(), 31);
   EXPECT_EQ(upd["n"].as<int>(), 1);
   JsonDocument del = message(2);
   EXPECT_EQ(del["op"].as<std::string>(), "delete");
-  EXPECT_EQ(del["sel"]["age"].as<int>(), 31);
+  EXPECT_EQ(del["sel"].as<std::string>(), R"({"_idx":{"$in":[1]}})");
+  EXPECT_FALSE(del["q"].is<JsonObject>());
   EXPECT_EQ(del["n"].as<int>(), 1);
   EXPECT_TRUE(del["doc"].isNull());
 }
@@ -1059,7 +1061,7 @@ TEST_F(CloudSyncTest, ChangesMadeWhileARestoreIsPendingAreReplayedOnTheRestoredL
   EXPECT_EQ(db.deleteRecords("cfg", R"({"name":"gone"})"), 1);
   EXPECT_EQ(publishedCount(), 0u);  // not pushed while a restore is pending
   EXPECT_EQ(seq("cfg"), 7);
-  EXPECT_TRUE(cloudSends(snapshotJson("cfg", "x", 9, 0, true, R"([{"name":"c1","age":5}])")));
+  EXPECT_TRUE(cloudSends(snapshotJson("cfg", "x", 9, 0, true, R"([{"name":"c1","age":5,"_idx":3}])")));
   // the cloud copy, then the local changes applied to it in order
   EXPECT_EQ(findNames("cfg", "{}"), (Names{"c1", "meanwhile"}));
   JsonDocument m;
@@ -1523,7 +1525,7 @@ TEST_F(CloudSyncTest, EndToEndDeviceLifecycle) {
 // ------------------------------------------------------- delta replay ----
 
 // A minimal cloud store: applies snapshots and ops exactly as published,
-// using the library's own filter rules for selectors. If its copy equals the
+// knowing no selector but the record ids. If its copy equals the
 // device list after a mixed online/offline session, the delta stream is
 // complete and correctly ordered.
 namespace {
@@ -1532,7 +1534,6 @@ struct FakeCloud {
   std::vector<std::string> docs;
   std::string inst;
   long seq = 0;
-  DBFilterProcessor filter;
 
   void apply(const std::string& payload) {
     JsonDocument msg;
@@ -1556,18 +1557,28 @@ struct FakeCloud {
     if (op == "add") {
       docs.push_back(serialize(msg["doc"]));
     } else if (op == "update" || op == "delete") {
-      JsonObject selector = msg["sel"].as<JsonObject>();
+      ASSERT_EQ(msg["sel"].size(), 1u) << payload;
+      JsonArray ids = msg["sel"]["_idx"]["$in"].as<JsonArray>();
+      ASSERT_GT(ids.size(), 0u) << payload;
       std::vector<std::string> next;
       int matched = 0;
       for (auto& stored : docs) {
         JsonDocument doc;
         deserializeJson(doc, stored);
-        if (filter.filterParse(selector, doc.as<JsonVariant>(), false)) {
+        long id = doc["_idx"].as<long>();
+        bool selected = false;
+        for (JsonVariant wanted : ids) selected = selected || wanted.as<long>() == id;
+        if (!selected) {
           next.push_back(stored);
           continue;
         }
         matched++;
-        if (op == "update") next.push_back(serialize(msg["doc"]));
+        if (op == "update") {
+          JsonDocument replaced;
+          replaced.set(msg["doc"]);
+          replaced["_idx"] = id;  // a record keeps its id
+          next.push_back(serialize(replaced.as<JsonVariant>()));
+        }
       }
       EXPECT_EQ(matched, msg["n"].as<int>()) << payload;
       docs = next;

@@ -31,6 +31,7 @@
 #include "../utils/db_utils.h"
 #include "../filter/filter_processor.h"
 #include "../reader/base_list_reader.h"
+#include "row_ids.h"
 
 // A record ready to be written: its serialized JSON line and, for timestamp
 // lists, the "_ts" value it is ordered by
@@ -52,10 +53,11 @@ class DBBaseListWriter {
     virtual int addRecords(String listName, DBRecordLine* records, int count) = 0;
     // Replaces the records matching the selector with the update object.
     // Returns the number of matches, -1 on failure.
-    virtual int updateRecords(String listName, JsonDocument* filterDoc, JsonObject* updateObject) = 0;
+    // ids collects the row ids of the matches
+    virtual int updateRecords(String listName, JsonDocument* filterDoc, JsonObject* updateObject, DBRowIds* ids) = 0;
     // Removes the records matching the selector. Returns the number of
     // matches, -1 on failure.
-    int deleteRecords(String listName, JsonDocument* filterDoc);
+    int deleteRecords(String listName, JsonDocument* filterDoc, DBRowIds* ids);
   protected:
     DBUtils* dbUtils;
     DBFilterProcessor* dbFilter;
@@ -63,8 +65,9 @@ class DBBaseListWriter {
     int maxRecords;
     // The line a matched record is replaced with by rewriteMatches()
     virtual void replacementLine(JsonObject* updateObject, long long lineTimestamp, String* line) = 0;
-    int rewriteMatches(String listName, JsonDocument* filterDoc, JsonObject* updateObject);
-    int countMatches(String listName, JsonDocument* filterDoc);
+    int rewriteMatches(String listName, JsonDocument* filterDoc, JsonObject* updateObject, DBRowIds* ids);
+    // rowId: id of the last match
+    int countMatches(String listName, JsonDocument* filterDoc, long* rowId);
     int appendLines(String listName, const DBRecordLine* records, int count);
     int appendLines(String listName, const DBRecordLine* records, int count, bool needsNewline);
     bool listFileTail(String listName, size_t* fileSize, bool* needsNewline);

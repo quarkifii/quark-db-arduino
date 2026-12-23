@@ -37,6 +37,9 @@
 // The sequence counter in "<list>.sync" is refreshed every this many changes;
 // in between the last oplog line is the source of truth (saves a flash write per change)
 #define __QUARKDB_SYNC_META_SAVE_EVERY__  32
+// Record ids are reserved on flash this many at a time (one metadata write
+// per that many new records); a reset skips what is left of a step
+#define __QUARKDB_SYNC_ROW_ID_STEP__ 64
 // Instance ids a list name remembers as deliberately deleted (oldest dropped first)
 #define __QUARKDB_MAX_INSTANCE_HISTORY__  8
 // Recently published (message id, seq) pairs kept per list to correlate acks

@@ -249,16 +249,19 @@ int DBWriteProcessor::updateRecords(String listName , String selector,JsonObject
   if (!prepareListWrite(&listName)) {
     return -1;
   }
+  JsonDocument holder;
+  JsonObject fields = DBRowIds::userFields(*jsonObject, &holder);
   String updateObjectJson;
-  serializeJson((*jsonObject), updateObjectJson);
+  serializeJson(fields, updateObjectJson);
+  DBRowIds ids(listener, listName, maxRecordSize);
   int count = dbUtils->isTimestampList(listName)
-                  ? timestampWriter->updateRecords(listName, &filterDoc, jsonObject)
-                  : this->updateFromJson(listName, &filterDoc, updateObjectJson);
+                  ? timestampWriter->updateRecords(listName, &filterDoc, &fields, &ids)
+                  : this->updateFromJson(listName, &filterDoc, updateObjectJson, &ids);
   if (count > 0 && listener != NULL) {
     // Canonical single-line selector for the oplog
     String selectorJson;
     serializeJson(filterDoc, selectorJson);
-    listener->onRecordsUpdated(listName, selectorJson, updateObjectJson, count);
+    listener->onRecordsUpdated(listName, ids.selector(), selectorJson, updateObjectJson, count);
   }
   return count;
 }
@@ -273,23 +276,24 @@ int DBWriteProcessor::deleteRecords(String listName, String selector) {
   if (!prepareListWrite(&listName)) {
     return -1;
   }
+  DBRowIds ids(listener, listName, maxRecordSize);
   int count = dbUtils->isTimestampList(listName)
-                  ? timestampWriter->deleteRecords(listName, &filterDoc)
-                  : this->deleteFromJson(listName, &filterDoc);
+                  ? timestampWriter->deleteRecords(listName, &filterDoc, &ids)
+                  : this->deleteFromJson(listName, &filterDoc, &ids);
   if (count > 0 && listener != NULL) {
     String selectorJson;
     serializeJson(filterDoc, selectorJson);
-    listener->onRecordsDeleted(listName, selectorJson, count);
+    listener->onRecordsDeleted(listName, ids.selector(), selectorJson, count);
   }
   return count;
 }
 // Update records in the list
-int DBWriteProcessor::updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson) {
-  return this->rewriteList(listName, filterDoc, &updateObjectJson);
+int DBWriteProcessor::updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson, DBRowIds* ids) {
+  return this->rewriteList(listName, filterDoc, &updateObjectJson, ids);
 }
 // Delete records in the list
-int DBWriteProcessor::deleteFromJson(String listName, JsonDocument* filterDoc) {
-  return this->rewriteList(listName, filterDoc, NULL);
+int DBWriteProcessor::deleteFromJson(String listName, JsonDocument* filterDoc, DBRowIds* ids) {
+  return this->rewriteList(listName, filterDoc, NULL, ids);
 }
 
 // Rewrite the list with matching records replaced by updateObjectJson, or
@@ -299,7 +303,8 @@ int DBWriteProcessor::deleteFromJson(String listName, JsonDocument* filterDoc) {
 // The new contents go to a ".tmp" file, renamed to ".new" once fully written
 // and then installed as the list, so a power loss never leaves the list
 // truncated (see DBUtils::recoverList). The rewrite keeps the list's format.
-int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, const String* updateObjectJson) {
+// ids collects the row ids of the matches (NULL for a repair).
+int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, const String* updateObjectJson, DBRowIds* ids) {
   listName.trim();
   if (!dbUtils->validateListName(listName.c_str())) {
     return -1;
@@ -334,10 +339,6 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
   if (!repair) {
     root = filterDoc->as<JsonObject>();
   }
-  JsonDocument updateDoc;
-  if (updateObjectJson != NULL && compact) {
-    deserializeJson(updateDoc, *updateObjectJson);
-  }
   int matchCount = 0;
   bool writeOk = true;
   JsonDocument record;
@@ -348,19 +349,29 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
       continue;
     }
     bool mismatch = repair || dbFilter->filterParse(root, record, false);
+    long id = repair ? 0 : DBRowIds::idOf(record.as<JsonVariantConst>());
     if (!mismatch) {
       matchCount++;
+      ids->matched(id);
       if (updateObjectJson == NULL) {
         continue;
       }
       Serial.println(" updating object" + String(matchCount));
+      String updated = ids->replacement(*updateObjectJson, id);
+      writeOk = writer.writeJsonLine(updated);
+      if (writeOk && cached) {
+        cacheManager->stageRecord(listName, updated);
+      }
+    } else if (!repair && id == 0 && ids->active()) {
+      // Numbered now, so that later changes can name it to the cloud
       if (compact) {
-        writeOk = writer.writeRecord(updateDoc.as<JsonVariantConst>());
-      } else {
-        writeOk = writer.writeJsonLine(*updateObjectJson);
-        if (writeOk && cached) {
-          cacheManager->stageRecord(listName, *updateObjectJson);
-        }
+        jsonString = "";
+        serializeJson(record, jsonString);
+      }
+      String numbered = ids->untouched(jsonString, id);
+      writeOk = writer.writeJsonLine(numbered);
+      if (writeOk && cached) {
+        cacheManager->stageRecord(listName, numbered);
       }
     } else if (compact) {
       writeOk = writer.writeRecord(record.as<JsonVariantConst>());
@@ -396,6 +407,9 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
     if (cached) cacheManager->abortRewrite(listName);
     return 0;
   }
+  if (!repair) {
+    ids->commit();
+  }
   // Marks the rewrite complete: from here a power loss rolls forward
   if (!SPIFFS.rename(tempFileName, dbUtils->getNewFileName(listName))) {
     Serial.println("Error writing file ->" + tempFileName);
@@ -422,7 +436,7 @@ int DBWriteProcessor::rewriteList(String listName, JsonDocument* filterDoc, cons
 // an append), keeping every complete record
 bool DBWriteProcessor::repairList(String listName) {
   Serial.println("Repairing incomplete record in ->" + listName);
-  return rewriteList(listName, NULL, NULL) >= 0;
+  return rewriteList(listName, NULL, NULL, NULL) >= 0;
 }
 
 // Add record in the list
@@ -430,16 +444,24 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
   if (!prepareListWrite(&listName)) {
     return false;
   }
+  JsonDocument holder;
+  JsonObject fields = DBRowIds::userFields(*jsonObject, &holder);
   if (dbUtils->isTimestampList(listName)) {
     DBRecordLine record;
-    if (!timestampWriter->prepareRecord(listName, *jsonObject, &record)) {
+    if (!timestampWriter->prepareRecord(listName, fields, &record)) {
       return false;
     }
-    return timestampWriter->addRecords(listName, &record, 1, listener) == 1;
+    return timestampWriter->addRecords(listName, &record, 1, listener, maxRecordSize) == 1;
+  }
+  DBRowIds ids(listener, listName, maxRecordSize);
+  JsonDocument rows;
+  JsonObject row = ids.newRecord(fields, &rows);
+  if (row.isNull() && !fields.isNull()) {
+    return false;
   }
   String fileName = dbUtils->getListFileName(listName);
   String jsonString;
-  serializeJson((*jsonObject), jsonString);
+  serializeJson(row, jsonString);
   // A power loss during an earlier append can leave a partial last record.
   // JSON list: a last line with no newline; terminate it so this record
   // starts on its own line. Compact list: an incomplete last frame; the list
@@ -466,7 +488,7 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
   }
   if (compact) {
     // A compact record must stay readable with the planned buffer size
-    size_t recordSize = measureMsgPack(*jsonObject);
+    size_t recordSize = measureMsgPack(row);
     if (maxRecordSize > 0 && recordSize > (size_t)maxRecordSize) {
       Serial.println("ERROR:Record of " + String((unsigned long)recordSize) + " bytes is larger than max record size "
                      + String(maxRecordSize) + " ->" + listName);
@@ -485,6 +507,7 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
   if (torn && !repairList(listName)) {
     return false;
   }
+  ids.commit();
   // Load the list into memory before the append so the new record is not
   // counted twice; it is added to the memory copy once it is on file
   bool cached = !compact && cacheManager != NULL && cacheManager->ensureLoaded(listName);
@@ -497,7 +520,7 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
     writer.writeNewline();
   }
   if (compact) {
-    writer.writeRecord(*jsonObject);
+    writer.writeRecord(row);
   } else {
     writer.writeJsonLine(jsonString);
   }
@@ -508,7 +531,7 @@ bool DBWriteProcessor::addRecord(String listName, JsonObject* jsonObject) {
   }
   if (cached) {
     if (writeOk) {
-      cacheManager->recordAdded(listName, jsonString, *jsonObject);
+      cacheManager->recordAdded(listName, jsonString, row);
     } else {
       // The file may hold a partial line; reload from it on the next access
       cacheManager->invalidate(listName);
@@ -538,11 +561,12 @@ int DBWriteProcessor::addRecords(String listName, JsonArray documents) {
         Serial.println("ERROR:Skipping element that is not an object ->" + listName);
         continue;
       }
-      if (timestampWriter->prepareRecord(listName, document.as<JsonObject>(), &records[count])) {
+      JsonDocument holder;
+      if (timestampWriter->prepareRecord(listName, DBRowIds::userFields(document.as<JsonObject>(), &holder), &records[count])) {
         count++;
       }
     }
-    int stored = timestampWriter->addRecords(listName, records, count, listener);
+    int stored = timestampWriter->addRecords(listName, records, count, listener, maxRecordSize);
     delete[] records;
     return stored;
   }
@@ -577,6 +601,8 @@ int DBWriteProcessor::addRecords(String listName, JsonArray documents) {
       remaining = 0;
     }
   }
+  DBRowIds ids(listener, listName, maxRecordSize);
+  JsonDocument rows;  // the numbered records
   std::vector<JsonObject> admittedObjects;
   std::vector<String> admittedJsons;
   int skippedForCapacity = 0;
@@ -586,6 +612,10 @@ int DBWriteProcessor::addRecords(String listName, JsonArray documents) {
       continue;
     }
     JsonObject obj = document.as<JsonObject>();
+    if (!obj[__QUARKDB_ROW_ID_KEY__].isUnbound()) {
+      Serial.println("WARN:Field \"" __QUARKDB_ROW_ID_KEY__ "\" is reserved and was ignored");
+      obj.remove(__QUARKDB_ROW_ID_KEY__);
+    }
     if (compact) {
       size_t recordSize = measureMsgPack(obj);
       if (maxRecordSize > 0 && recordSize > (size_t)maxRecordSize) {
@@ -596,6 +626,10 @@ int DBWriteProcessor::addRecords(String listName, JsonArray documents) {
     } else if ((int)admittedJsons.size() >= remaining) {
       skippedForCapacity++;
       continue;
+    }
+    obj = ids.newRecord(obj, &rows);
+    if (obj.isNull()) {
+      return -1;
     }
     String json;
     serializeJson(obj, json);
@@ -611,6 +645,7 @@ int DBWriteProcessor::addRecords(String listName, JsonArray documents) {
   if (torn && !repairList(listName)) {
     return -1;
   }
+  ids.commit();
   // Load before appending so the batch is not counted twice
   bool cached = !compact && cacheManager != NULL && cacheManager->ensureLoaded(listName);
   DBListWriter writer;
@@ -729,6 +764,7 @@ int DBWriteProcessor::stageListFromFile(String path, bool isCompact, String temp
       ok = false;
       break;
     }
+    record.remove(__QUARKDB_ROW_ID_KEY__);  // ids belong to the list, not to its content
     ok = writer.writeRecord(record.as<JsonVariantConst>());
     count++;
   }
@@ -938,6 +974,7 @@ bool DBWriteProcessor::stageArchiveSection(File* in, String path, DBArchiveEntry
       ok = false;
       break;
     }
+    record.remove(__QUARKDB_ROW_ID_KEY__);
     if (!writer.writeRecord(record.as<JsonVariantConst>())) {
       Serial.println("Error writing file ->" + entry->name);
       ok = false;

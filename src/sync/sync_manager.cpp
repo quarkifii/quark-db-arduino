@@ -268,6 +268,44 @@ bool DBSyncManager::enableListSync(String listName, QuarkListSyncOptions options
   return oplog->enable(listName, options.restore);
 }
 
+// Highest "_idx" stored in a list, 0 if its records are not numbered
+long DBSyncManager::highestRowId(const String& listName) {
+  long highest = 0;
+  DBListReader reader;
+  if (!reader.open(dbUtils->getListFileName(listName), maxRecordSize)) {
+    return 0;
+  }
+  JsonDocument record;
+  int status;
+  while ((status = reader.next(&record, NULL)) != QUARKDB_RECORD_END) {
+    long id = status == QUARKDB_RECORD_OK ? DBRowIds::idOf(record.as<JsonVariantConst>()) : 0;
+    if (id > highest) {
+      highest = id;
+    }
+  }
+  reader.close();
+  return highest;
+}
+
+long DBSyncManager::nextRowId(const String& listName) {
+  if (!oplog->isEnabled(listName)) {
+    return 0;
+  }
+  SyncListState* s = oplog->get(listName);
+  if (s->nextRowId == 0) {
+    // Never numbered under this metadata: the records may still have ids
+    // from an earlier backup
+    oplog->raiseRowIds(s, highestRowId(listName));
+  }
+  return s->nextRowId;
+}
+
+void DBSyncManager::useRowIds(const String& listName, int count) {
+  if (oplog->isEnabled(listName)) {
+    oplog->useRowIds(oplog->get(listName), count);
+  }
+}
+
 bool DBSyncManager::disableListSync(String listName) {
   listName.trim();
   if (!dbUtils->validateListName(listName.c_str())) {
@@ -319,18 +357,18 @@ void DBSyncManager::onRecordAdded(const String& listName, const String& docJson)
   afterLocalChange(listName, oplog->append(listName, "add", NULL, &docJson, -1));
 }
 
-void DBSyncManager::onRecordsUpdated(const String& listName, const String& selectorJson, const String& docJson, int count) {
+void DBSyncManager::onRecordsUpdated(const String& listName, const String& rowIds, const String& selectorJson, const String& docJson, int count) {
   if (!oplog->isEnabled(listName)) {
     return;
   }
-  afterLocalChange(listName, oplog->append(listName, "update", &selectorJson, &docJson, count));
+  afterLocalChange(listName, oplog->append(listName, "update", &rowIds, &docJson, count, &selectorJson));
 }
 
-void DBSyncManager::onRecordsDeleted(const String& listName, const String& selectorJson, int count) {
+void DBSyncManager::onRecordsDeleted(const String& listName, const String& rowIds, const String& selectorJson, int count) {
   if (!oplog->isEnabled(listName)) {
     return;
   }
-  afterLocalChange(listName, oplog->append(listName, "delete", &selectorJson, NULL, count));
+  afterLocalChange(listName, oplog->append(listName, "delete", &rowIds, NULL, count, &selectorJson));
 }
 
 // The list file is gone. The metadata becomes a tombstone and the instance
@@ -366,6 +404,7 @@ void DBSyncManager::onListReplaced(const String& listName) {
     abortRestore(s);
     s->restoreFromSeq = -1;  // the replaced list supersedes the changes before it
   }
+  oplog->rememberFormat(s);  // an import may change it
   oplog->clearLog(listName);
   s->seq = s->seq + 1;
   oplog->save(s);
@@ -579,14 +618,14 @@ int DBSyncManager::pushPending(SyncListState* s) {
         gap = true;
         break;
       }
-      // A torn line (power loss mid-append) cannot be replayed
-      JsonDocument check;
-      if (deserializeJson(check, line)) {
+      // A torn line cannot be replayed, nor a change to records without id
+      String entry;
+      if (!DBOplog::messageOf(line, &entry)) {
         gap = true;
         break;
       }
       unsigned long mid = newMid();
-      String msg = header("op", s->name, s->inst, mid) + "," + line.substring(1);
+      String msg = header("op", s->name, s->inst, mid) + "," + entry.substring(1);
       if (msg.length() > limit) {
         gap = true;
         break;
@@ -1128,9 +1167,23 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
     return false;
   }
   if (index == 0) {
-    // The restored copy is written in the local list's form
-    s->restoreFormat = listFormat(s->name);
+    // The copy is restored as the list type that was backed up, which the
+    // cloud knows from "listConfig" in the dbStatus reports. A cloud
+    // that does not tell gets the local list's form, also when the list is
+    // gone from flash (formatted while running)
+    String listType = msg["listType"] | "";
+    s->restoreCached = listType == "cached";
+    if (listType == "jsonl" || s->restoreCached) {
+      s->restoreFormat = QUARKDB_SYNC_FORMAT_JSON;
+    } else if (listType == "compact") {
+      s->restoreFormat = QUARKDB_SYNC_FORMAT_COMPACT;
+    } else if (listType == "timestamp") {
+      s->restoreFormat = QUARKDB_SYNC_FORMAT_TIMESTAMP;
+    } else {
+      s->restoreFormat = oplog->rememberFormat(s);
+    }
     s->restoreLastTs = QUARKDB_TS_OPEN_START;
+    s->restoreMaxRowId = 0;
     s->restoreInst = String(msg["inst"] | "");
     if (s->restoreInst.length() == 0) {
       Serial.println("ERROR: Sync snapshot without instance id, restore aborted ->" + s->name);
@@ -1167,12 +1220,20 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
       refused = "more records than max records";
       break;
     }
+    // The records keep their ids; one that is no id is dropped
+    long rowId = DBRowIds::idOf(doc.as<JsonVariantConst>());
+    if (rowId == 0) {
+      doc.remove(__QUARKDB_ROW_ID_KEY__);
+    } else if (rowId > s->restoreMaxRowId) {
+      s->restoreMaxRowId = rowId;
+    }
     if (s->restoreFormat == QUARKDB_SYNC_FORMAT_TIMESTAMP) {
       // Stored sorted and unique by "_ts", with "_ts" first, exactly as the
       // writer keeps a timestamp list; anything else would break range reads
       JsonObject object = doc.as<JsonObject>();
       long long timestamp = 0;
-      if (!dbUtils->getTimestamp(object[__QUARKDB_TS_KEY__], &timestamp) || object.size() < 2) {
+      if (!dbUtils->getTimestamp(object[__QUARKDB_TS_KEY__], &timestamp) ||
+          object.size() < (rowId > 0 ? 3U : 2U)) {
         refused = "timestamp record without a valid \"" __QUARKDB_TS_KEY__ "\"";
         break;
       }
@@ -1227,21 +1288,22 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
   if (cacheManager != NULL) {
     cacheManager->invalidate(s->name);
   }
-  // The cached state of a timestamp list is cleared before the content
-  // changes, so a power loss can never leave it describing the old file
-  if (s->restoreFormat == QUARKDB_SYNC_FORMAT_TIMESTAMP && dbUtils->isTimestampList(s->name) &&
-      !dbUtils->clearTimestampState(s->name)) {
+  if (!installRestored(s, restoreFile)) {
     Serial.println("ERROR: Sync could not install snapshot ->" + s->name);
     abortRestore(s);
     return false;
   }
-  if (!SPIFFS.rename(restoreFile, dbUtils->getNewFileName(s->name)) || !dbUtils->installNewFile(s->name)) {
-    Serial.println("ERROR: Sync could not install snapshot ->" + s->name);
-    abortRestore(s);
-    return false;
-  }
+  s->format = s->restoreFormat;
+  // The memory copy was dropped above; a cached list stays enabled and is
+  // loaded again by its next access. Only plain lists can be cached
   if (cacheManager != NULL) {
-    cacheManager->removeList(s->name);
+    if (s->format != QUARKDB_SYNC_FORMAT_JSON) {
+      cacheManager->removeList(s->name);
+    } else if (s->restoreCached && !cacheManager->isEnabled(s->name)) {
+      cacheManager->enableList(s->name);
+    } else {
+      cacheManager->restoreMarker(s->name);
+    }
   }
   // Changes made locally while the restore was pending are not lost: their
   // oplog entries are set aside and applied to the restored copy below
@@ -1264,6 +1326,7 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
   s->seq = seqKnown ? s->restoreSeq : localSeq;
   s->history = "";
   s->lost = false;
+  oplog->raiseRowIds(s, s->restoreMaxRowId);
   oplog->save(s);
   DBOplog::forgetSent(s);  // acks for the previous instance no longer apply
   s->cloudSeq = seqKnown ? s->seq : -1;
@@ -1288,6 +1351,34 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
     }
   }
   return true;
+}
+
+// Replaces the list file with the staged one and makes the timestamp marker
+// match its form. Ordered so that a power loss never leaves records that are
+// not sorted by "_ts" marked as a timestamp list: at worst a list whose type
+// was changing is found as a plain one. On failure the old list is kept.
+bool DBSyncManager::installRestored(SyncListState* s, const String& restoreFile) {
+  bool toTimestamp = s->restoreFormat == QUARKDB_SYNC_FORMAT_TIMESTAMP;
+  bool wasTimestamp = dbUtils->isTimestampList(s->name);
+  String markerFile = dbUtils->getTimestampMarkerFileName(s->name);
+  String newFile = dbUtils->getNewFileName(s->name);
+  if (wasTimestamp) {
+    // Its cached state describes the old file
+    if (toTimestamp ? !dbUtils->clearTimestampState(s->name) : !SPIFFS.remove(markerFile)) {
+      return false;
+    }
+  }
+  if (!SPIFFS.rename(restoreFile, newFile)) {
+    if (wasTimestamp && !toTimestamp) {
+      dbUtils->clearTimestampState(s->name);  // still a timestamp list
+    }
+    return false;
+  }
+  if (toTimestamp && !wasTimestamp && !dbUtils->clearTimestampState(s->name)) {
+    SPIFFS.remove(newFile);
+    return false;
+  }
+  return dbUtils->installNewFile(s->name);
 }
 
 // Applies the oplog entries after fromSeq, set aside in replayFile, to the
@@ -1318,8 +1409,11 @@ int DBSyncManager::replayLocalChanges(const String& listName, const String& repl
     }
     String op = entry["op"] | "";
     String selector;
-    if (!entry["sel"].isNull()) {
-      serializeJson(entry["sel"], selector);
+    // Not the ids in "sel": the restored records have others
+    if (!entry["q"].isNull()) {
+      serializeJson(entry["q"], selector);
+    } else if (!entry["sel"].isNull() && entry["sel"][__QUARKDB_ROW_ID_KEY__].isNull()) {
+      serializeJson(entry["sel"], selector);  // logged by an older version
     }
     JsonObject doc = entry["doc"].as<JsonObject>();
     if (op == "add" && !doc.isNull()) {

@@ -84,11 +84,18 @@ int DBTimestampListWriter::addRecords(String listName, DBRecordLine* records, in
   return addRecords(listName, records, count, NULL);
 }
 
-int DBTimestampListWriter::addRecords(String listName, DBRecordLine* records, int count, DBWriteListener* listener) {
+int DBTimestampListWriter::addRecords(String listName, DBRecordLine* records, int count, DBWriteListener* listener, int maxRecordSize) {
   if (count <= 0) {
     return 0;
   }
   sortAndDeduplicate(records, &count);
+  DBRowIds ids(listener, listName, maxRecordSize);
+  if (ids.active()) {
+    for (int i = 0; i < count; i++) {
+      records[i].json = ids.newRecord(records[i].json);
+    }
+    ids.commit();
+  }
   return mergeRecords(listName, records, count, listener);
 }
 
@@ -244,19 +251,20 @@ int DBTimestampListWriter::mergeRecords(String listName, DBRecordLine* records, 
 // a record already holding it); several matches are refused (-1) before
 // anything is written since they cannot all take the same "_ts". An update
 // object with an invalid "_ts", or with nothing but a "_ts", is refused.
-int DBTimestampListWriter::updateRecords(String listName, JsonDocument* filterDoc, JsonObject* updateObject) {
+int DBTimestampListWriter::updateRecords(String listName, JsonDocument* filterDoc, JsonObject* updateObject, DBRowIds* ids) {
   if ((*updateObject)[__QUARKDB_TS_KEY__].isNull()) {
     if (!hasFieldsBesidesTimestamp(*updateObject)) {
       Serial.println("ERROR:Update needs at least one field besides \"" __QUARKDB_TS_KEY__ "\" ->" + listName);
       return -1;
     }
-    return rewriteMatches(listName, filterDoc, updateObject);
+    return rewriteMatches(listName, filterDoc, updateObject, ids);
   }
   DBRecordLine record;
   if (!prepareRecord(listName, *updateObject, &record)) {
     return -1;
   }
-  int matches = countMatches(listName, filterDoc);
+  long rowId = 0;
+  int matches = countMatches(listName, filterDoc, &rowId);
   if (matches < 0) {
     return -1;
   }
@@ -264,7 +272,11 @@ int DBTimestampListWriter::updateRecords(String listName, JsonDocument* filterDo
     Serial.println("ERROR:Selector matches " + String(matches) + " records; an update with \"" __QUARKDB_TS_KEY__ "\" must match one ->" + listName);
     return -1;
   }
-  return moveMatch(listName, filterDoc, record);
+  if (matches == 1) {
+    ids->matched(rowId);
+    record.json = ids->replacement(record.json, rowId);
+  }
+  return moveMatch(listName, filterDoc, record, ids);
 }
 
 // In-place update: the stored "_ts" with the update object's other fields
@@ -275,7 +287,7 @@ void DBTimestampListWriter::replacementLine(JsonObject* updateObject, long long 
 // Rewrites the list with the (single) matching record dropped and the
 // record written where its "_ts" belongs, replacing a stored record with
 // that "_ts". Nothing changes when no record matches.
-int DBTimestampListWriter::moveMatch(String listName, JsonDocument* filterDoc, const DBRecordLine& record) {
+int DBTimestampListWriter::moveMatch(String listName, JsonDocument* filterDoc, const DBRecordLine& record, DBRowIds* ids) {
   File dataFile;
   File tempFile;
   if (!beginRewrite(listName, &dataFile, &tempFile)) {
@@ -309,7 +321,7 @@ int DBTimestampListWriter::moveMatch(String listName, JsonDocument* filterDoc, c
       matchCount++;
       continue;
     }
-    writeOk = writeOk && writeLine(tempFile, line);
+    writeOk = writeOk && writeLine(tempFile, ids->active() ? ids->untouched(line, DBRowIds::idOf(line)) : line);
     kept++;
     lastKept = lineTimestamp;
   }
@@ -322,6 +334,7 @@ int DBTimestampListWriter::moveMatch(String listName, JsonDocument* filterDoc, c
   tempFile.close();
   if (matchCount > 0) {
     Serial.println(" updating object" + String(matchCount));
+    ids->commit();
   }
   if (!commitRewrite(listName, writeOk, matchCount > 0, kept, lastKept)) {
     return -1;

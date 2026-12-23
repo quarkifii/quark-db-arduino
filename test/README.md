@@ -14,6 +14,9 @@ cd test
 ./run_tests.sh --clean    # wipe the cached build first
 ```
 
+`./run_cloud_tests.sh` runs the cloud scenarios against a real server, see
+[Live cloud tests](#live-cloud-tests).
+
 The only requirement is Docker. Each run of `run_tests.sh`:
 
 1. Builds the `quarkdb-tests` image from `docker/Dockerfile` (Ubuntu 22.04,
@@ -178,6 +181,7 @@ read would return `-1`.
 | `unit/cloud_task_test.cpp` | Cloud tasks `pushImport` / `pushExport`: stage sequence (init, progress, done or terminal error), full and subset import/export byte for byte, chunking, retries, dropped connections resumed, servers without Range, size/space/storage limits, archive corruption inside and outside the subset, busy, bad requests, URL prefix and https rules, no HTTP client, timeout, pause while offline, one HTTP request per `processCloudTask()`, credentials never published or logged, and the snapshot of an imported synced list |
 | `unit/cloud_mqtt_mock_test.cpp` | Checks that the PubSubClient mock behaves like the real client where the library depends on it |
 | `unit/cloud_transport_test.cpp` | `QuarkMqttTransport` over the mock, payload limit from the client buffer, MQTT topic filter matching |
+| `unit/cloud_row_id_test.cpp` | Record ids (`_idx`) for every list form: updates and deletes sent by id only, ids never reused across deletes and reboots, hidden from reads and exports, records without id (older data, imports, old cloud copies) numbered and sent as a snapshot, restores and their replay |
 | `unit/cloud_oplog_test.cpp` | Per list sync enable/disable, oplog entries for every write path (API and CLI), sequence numbers, persistence across reboots and power loss, rollover at `maxOplogBytes`, tombstones of deleted lists |
 | `unit/cloud_sync_test.cpp` | The protocol: `syncCloud()` query, `status` handling (in sync, behind, no copy, ahead, instance mismatch with both restore policies), delta push in order, offline accumulation and flush, failed publish retry, acks, cloud range requests (`request` with `from`/`to`, replayed or answered with a snapshot when the oplog rolled over), waiting for the status answer with re-query after `queryTimeoutMs`, automatic restore of a wiped device on instance mismatch, the history of deleted instances (never restored, bounded, persisted) and the `lost` flag (restored or pushed as snapshot, never deltas), message-id correlation (every publish has a unique `mid`; `status` must echo the open query's, `snapshot` chunks the restore's, `ack` names the op it confirms and acks apply in any order), and the rogue-cloud defences (unsolicited status/snapshots ignored, one answer per query, request throttling, inbound size cap, restore byte cap and timeout, zero publishes for a stream of junk), and the snapshot integrity check (CRC-32 + count on the last chunk, verified against a zlib vector; wrong, missing or miscounted checksums discard the staged copy, outbound snapshots carry them too), chunked snapshots both ways, `restoreFromCloud()`, deleted lists, multiple lists, `getSyncInfo()` and an end-to-end device lifecycle |
 
@@ -197,6 +201,55 @@ on the subscribe topic exactly like `PubSubClient::loop()` would, through
 the callback registered with `setCallback()` and `QuarkDB::handleMessage()`.
 The message formats are documented in `API.md` ("Cloud Backup over MQTT")
 and in `src/sync/sync_manager.h`.
+
+## Live cloud tests
+
+`run_cloud_tests.sh` runs the cloud backup scenarios against a **real cloud
+server** instead of a scripted one:
+
+```bash
+./run_cloud_tests.sh <cloudip> <cloud port> <mqtt username> <mqtt password> <upstream topic> <downstream topic>
+./run_cloud_tests.sh 192.168.1.20 1883 dev1 secret devices/dev1/quarkdb/out devices/dev1/quarkdb/in
+./run_cloud_tests.sh ... --gtest_filter='*Restore*'     # any gtest flag may follow
+```
+
+Upstream is device to cloud (`publishTopic`), downstream cloud to device
+(`subscribeTopic`). **Use the topics of a device reserved for testing.** The
+tests use random list names and drop them from the cloud afterwards, but they
+also publish `dbStatus` reports describing the test device. Plain MQTT over
+TCP only (no TLS). Exit code: 0 passed, 1 a test failed, 2 the server could
+not be used (connection, credentials, or no answer to a `query`; checked once
+before the tests start).
+
+| Variable | Meaning |
+|----------|---------|
+| `QUARKDB_CLOUD_CLIENT_ID` | MQTT client id, if the broker expects a certain one (default random) |
+| `QUARKDB_CLOUD_TIMEOUT_MS` | longest wait for an answer (default 10000) |
+| `QUARKDB_CLOUD_QUIET_MS` | how long "nothing is sent" is watched (default 500) |
+| `QUARKDB_CLOUD_MAX_INBOUND` | the device's `maxInboundBytes` (default the library's, 1024); raise it to look past a server that sends larger chunks |
+
+The device is still the library on the mocked SPIFFS, Serial and ESP, with
+the same sanitizers and for both platforms. MQTT is the real PubSubClient 2.8
+over a socket (`cloud/mocks/WiFiClient.h`). The fixture in
+`cloud/live_cloud_helpers.h` adds:
+
+- **a probe**: `cloudStatus()` / `cloudCopy()` send a `query` / `restore` of
+  their own and keep the answer from the device. `expectCloudMatches(list)`
+  checks that the cloud holds the device's `inst`, `seq` and records (same
+  records in the same order; the order of keys inside a record does not matter);
+- **a faulty link**: `onSend` / `onReceive` fail, lose, change, repeat or
+  reorder real messages, so faults need no scripted cloud.
+
+| File | Covers |
+|------|--------|
+| `cloud/live_query_test.cpp` | `query` / `status`: `mid` correlation, several lists, up to date, lost / repeated / late answers, retries, cloud ahead, `disableSync()`, `dbStatus` |
+| `cloud/live_oplog_test.cpp` | Every write path online and offline, acks, rollover, lost / repeated / failed ops, gap `request`, random changes over a bad link, timestamp rules, value fidelity, every selector operator |
+| `cloud/live_snapshot_restore_test.cpp` | Chunked, empty, imported, interrupted and damaged snapshots; restore after a wipe or loss, on demand, with changes in between; damaged, missing, repeated, swapped, oversized and abandoned restores |
+| `cloud/live_delete_test.cpp` | Drop online, offline and lost, list created again, a device's whole life |
+
+Not covered, because only the server can start them: `getReport`,
+`pushImport` and `pushExport`. They are tested with mocks
+(`cloud_report_status_test.cpp`, `cloud_task_test.cpp`).
 
 ## Behaviour notes
 
@@ -354,7 +407,7 @@ and in `src/sync/sync_manager.h`.
   updated afterwards (`addRecord()`/`addRecords()` append, `updateRecords()`/`deleteRecords()`
   stage the rewritten records and swap them in once the new file is
   installed; any failure drops the memory copy so the next access reloads it
-  from the file). Aggregates stream from SPIFFS, and `importList()`, `importAll()`, and `restoreFromCloud()` unload and remove the `.cache` marker. Two limits apply to all cached lists together, the number of lists
+  from the file). Aggregates stream from SPIFFS, and `importList()` and `importAll()` unload the list and remove its `.cache` marker; `restoreFromCloud()` only drops the memory copy. Two limits apply to all cached lists together, the number of lists
   and the total record bytes; both setters clamp to
   `__QUARKDB_SYSTEM_MAX_CACHED_LISTS__` / `__QUARKDB_SYSTEM_MAX_CACHE_RECORDS_SIZE__`
   (`utils/memory_utils.h`, different for ESP8266 and ESP32, so tests use

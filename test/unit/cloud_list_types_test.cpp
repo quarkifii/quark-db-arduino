@@ -186,7 +186,7 @@ TEST_F(CloudListTypesTest, TimestampListChangesAreLoggedLikeAPlainList) {
     EXPECT_EQ(d["seq"].as<long>(), static_cast<long>(i + 1)) << lines[i];
   }
   // Added records are logged as stored, "_ts" first
-  EXPECT_NE(lines[3].find(R"("doc":{"_ts":2000,"name":"b2"})"), std::string::npos) << lines[3];
+  EXPECT_NE(lines[3].find(R"("doc":{"_ts":2000,"name":"b2","_idx":4})"), std::string::npos) << lines[3];
   EXPECT_EQ(seq("ts"), 9);
   EXPECT_EQ(findNames("ts", "{}"), (Names{"b2", "c1", "d", "e"}));
 }
@@ -264,8 +264,8 @@ TEST_F(CloudListTypesTest, TimestampSnapshotIsSortedWithTsFirstAndFlagged) {
   ASSERT_EQ(connectAndSync(), 1);
   ASSERT_TRUE(cloudSends(statusJson("ts", "", 0)));
   auto docs = snapshotDocs("ts");
-  EXPECT_EQ(docs, (std::vector<std::string>{R"({"_ts":1000,"name":"a"})", R"({"_ts":2000,"name":"b"})",
-                                            R"({"_ts":3000,"name":"c"})"}));
+  EXPECT_EQ(docs, (std::vector<std::string>{R"({"_ts":1000,"name":"a","_idx":2})", R"({"_ts":2000,"name":"b","_idx":3})",
+                                            R"({"_ts":3000,"name":"c","_idx":1})"}));
   JsonDocument last = lastSnapshotChunk("ts");
   EXPECT_EQ(last["ts"], true);
   EXPECT_EQ(last["count"], 3);
@@ -294,8 +294,8 @@ TEST_F(CloudListTypesTest, CompactSnapshotCarriesEveryRecordAsJson) {
   ASSERT_EQ(connectAndSync(), 1);
   ASSERT_TRUE(cloudSends(statusJson("packed", "", 0)));
   auto docs = snapshotDocs("packed");
-  EXPECT_EQ(docs, (std::vector<std::string>{R"({"_ts":3000,"name":"c"})", R"({"_ts":1000,"name":"a"})",
-                                            R"({"_ts":2000,"name":"b"})"}));
+  EXPECT_EQ(docs, (std::vector<std::string>{R"({"_ts":3000,"name":"c","_idx":1})", R"({"_ts":1000,"name":"a","_idx":2})",
+                                            R"({"_ts":2000,"name":"b","_idx":3})"}));
   JsonDocument last = lastSnapshotChunk("packed");
   EXPECT_FALSE(last["ts"].is<bool>());
   EXPECT_EQ(last["count"], 3);
@@ -408,9 +408,7 @@ TEST_P(CloudListTypesRoundTrip, WipedListIsRestoredInItsOwnForm) {
 
 // Runtime SPIFFS format without rebooting or recreating the list: RAM oplog
 // state still exists so restoreFromCloud() sends a restore request, and the
-// restored list is expected to keep its original form when the cloud replies
-// (currently fails for Compact and Timestamp because listFormat() reads the
-// wiped flash and resets them to jsonl).
+// restored list keeps the form remembered in RAM when the cloud replies.
 TEST_P(CloudListTypesRoundTrip, RuntimeFormatWithoutRebootRestoresSameTypeWithoutCreatingList) {
   const Form form = GetParam();
   const BackedUpList cloud = backupList(form);
@@ -448,8 +446,8 @@ TEST_P(CloudListTypesRoundTrip, FormattedAndRebootedWithoutCreateListCannotResto
 }
 
 // Flash formatted and device rebooted, then the sketch recreates the list with
-// a different type before restoring from cloud: the restored list keeps the
-// newly created local type rather than reverting to the backed-up type.
+// a different type before restoring from a cloud that sends no "listType": the
+// restored list keeps the newly created local type rather than reverting to the backed-up type.
 TEST_P(CloudListTypesRoundTrip, FormattedAndRebootedWithChangedListTypeKeepsNewTypeOnRestore) {
   const Form originalForm = GetParam();
   const BackedUpList cloud = backupList(originalForm, /*ascending=*/true);
@@ -482,6 +480,120 @@ TEST_P(CloudListTypesRoundTrip, FormattedAndRebootedWithChangedListTypeKeepsNewT
 }
 
 INSTANTIATE_TEST_SUITE_P(CloudListTypes, CloudListTypesRoundTrip,
+                         ::testing::Values(Form::Json, Form::Compact, Form::Timestamp),
+                         [](const ::testing::TestParamInfo<Form>& p) { return formName(p.param); });
+
+// ------------------------------------------------------- "listType" ----
+
+// The type the cloud backed up decides, whatever the local list is
+class CloudListTypeRestore : public CloudListTypesTest, public ::testing::WithParamInterface<Form> {
+ protected:
+  std::string typed(const char* listType, const std::string& docs) {
+    std::string m = snapshotJson("data", "c1", 7, 0, true, docs);
+    return m.substr(0, m.size() - 1) + ",\"listType\":\"" + listType + "\"}";
+  }
+  void expectType(const std::string& listType) {
+    EXPECT_EQ(db.isTimestampList("data"), listType == "timestamp");
+    EXPECT_EQ(SPIFFS.readRaw(listPath("data")).compare(0, 6, compactHeader()) == 0, listType == "compact");
+    if (listType == "cached") {
+      EXPECT_TRUE(db.isCachedListEnabled("data"));
+    }
+    if (listType == "compact" || listType == "timestamp") {
+      EXPECT_FALSE(db.isCachedListEnabled("data"));
+    }
+  }
+  const std::string kDocs = R"([{"_ts":1000,"name":"a"},{"_ts":2000,"name":"b"}])";
+};
+
+TEST_P(CloudListTypeRestore, CloudTypeReplacesTheLocalType) {
+  for (const char* listType : {"jsonl", "cached", "compact", "timestamp"}) {
+    SCOPED_TRACE(listType);
+    SPIFFS.reset();
+    mqtt.reset();
+    mqtt.setBufferSize(4096);
+    onlineLists.clear();
+    ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+    syncedOnline("data", GetParam());
+    if (GetParam() == Form::Json) {
+      ASSERT_TRUE(db.enableCachedList("data"));
+    }
+    ASSERT_TRUE(add("data", R"({"_ts":9000,"name":"local"})"));
+    requestRestore("data");
+    ASSERT_TRUE(cloudSends(typed(listType, kDocs)));
+    EXPECT_EQ(state("data"), "insync");
+    expectType(listType);
+    EXPECT_EQ(findNames("data", "{}"), (Names{"a", "b"}));
+    // It behaves and is reported in dbStatus as that type, also after a reset
+    clearPublished();
+    ASSERT_TRUE(add("data", R"({"_ts":500,"name":"z"})"));
+    if (std::string(listType) != "jsonl") {  // caching is a local setting: a cached list stays cached
+      ASSERT_TRUE(cloudSends(R"({"type":"getReport"})"));
+      EXPECT_EQ(message(1)["listConfig"][0]["type"].as<std::string>(), listType);
+    }
+    const Names want = std::string(listType) == "timestamp" ? Names{"z", "a", "b"} : Names{"a", "b", "z"};
+    EXPECT_EQ(findNames("data", "{}"), want);
+    mqtt.disconnect();
+    reboot();
+    expectType(listType);
+    EXPECT_EQ(findNames("data", "{}"), want);
+  }
+}
+
+TEST_P(CloudListTypeRestore, ListLostBeforeARebootComesBackAsItsType) {
+  syncedOnline("data", GetParam());
+  mqtt.disconnect();
+  SPIFFS.remove(listPath("data").c_str());
+  SPIFFS.remove(tsMarkerPath("data").c_str());
+  reboot();
+  const char* listType = GetParam() == Form::Json ? "jsonl" : GetParam() == Form::Compact ? "compact" : "timestamp";
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  requestRestore("data");
+  ASSERT_TRUE(cloudSends(typed(listType, kDocs)));
+  expectType(listType);
+  EXPECT_EQ(findNames("data", "{}"), (Names{"a", "b"}));
+}
+
+TEST_P(CloudListTypeRestore, UnknownTypeKeepsTheLocalForm) {
+  syncedOnline("data", GetParam());
+  requestRestore("data");
+  ASSERT_TRUE(cloudSends(typed("future", kDocs)));
+  expectType(GetParam() == Form::Json ? "jsonl" : GetParam() == Form::Compact ? "compact" : "timestamp");
+  EXPECT_EQ(findNames("data", "{}"), (Names{"a", "b"}));
+}
+
+// A restore that changes the type but cannot be installed changes nothing
+TEST_P(CloudListTypeRestore, FailedInstallKeepsListAndType) {
+  for (const char* listType : {"jsonl", "compact", "timestamp"}) {
+    SCOPED_TRACE(listType);
+    SPIFFS.reset();
+    mqtt.reset();
+    mqtt.setBufferSize(4096);
+    onlineLists.clear();
+    ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+    syncedOnline("data", GetParam());
+    ASSERT_TRUE(add("data", R"({"_ts":9000,"name":"local"})"));
+    const std::string file = SPIFFS.readRaw(listPath("data"));
+    requestRestore("data");
+    SPIFFS.failRename();
+    EXPECT_FALSE(cloudSends(typed(listType, kDocs)));
+    SPIFFS.failRename(false);
+    EXPECT_EQ(SPIFFS.readRaw(listPath("data")), file);
+    EXPECT_EQ(db.isTimestampList("data"), GetParam() == Form::Timestamp);
+    EXPECT_EQ(findNames("data", "{}"), (Names{"local"}));
+  }
+}
+
+// Unsorted records can never become a timestamp list
+TEST_P(CloudListTypeRestore, UnsortedTimestampCopyIsRefused) {
+  syncedOnline("data", GetParam());
+  ASSERT_TRUE(add("data", R"({"_ts":9000,"name":"local"})"));
+  requestRestore("data");
+  EXPECT_FALSE(cloudSends(typed("timestamp", R"([{"_ts":2000,"name":"b"},{"_ts":1000,"name":"a"}])")));
+  EXPECT_EQ(db.isTimestampList("data"), GetParam() == Form::Timestamp);
+  EXPECT_EQ(findNames("data", "{}"), (Names{"local"}));
+}
+
+INSTANTIATE_TEST_SUITE_P(CloudListTypes, CloudListTypeRestore,
                          ::testing::Values(Form::Json, Form::Compact, Form::Timestamp),
                          [](const ::testing::TestParamInfo<Form>& p) { return formName(p.param); });
 
@@ -557,8 +669,7 @@ TEST_F(CloudListTypesTest, RestoreIntoACompactListKeepsItCompact) {
   EXPECT_EQ(findNames("packed", "{}"), (Names{"b"}));
 }
 
-// Restoring a cached list keeps caching enabled (currently fails because
-// DBSyncManager::handleSnapshot() calls cacheManager->removeList()).
+// Restoring a cached list keeps caching enabled.
 TEST_F(CloudListTypesTest, RestoreIntoACachedListKeepsCacheEnabled) {
   syncedOnline("mem", Form::Json);
   ASSERT_TRUE(db.enableCachedList("mem"));
@@ -751,9 +862,9 @@ TEST_P(CloudListTypesSync, EveryWritePathIsLoggedOffline) {
   EXPECT_EQ(findNames("data", "{}"), (Names{"a1", "d1"}));
   auto lines = oplogLines("data");
   ASSERT_EQ(lines.size(), 8u);
-  EXPECT_NE(lines[0].find(R"("doc":{"_ts":1000,"name":"a"})"), std::string::npos) << lines[0];
-  EXPECT_NE(lines[3].find(R"("sel":{"name":"a"},"doc":{"name":"a1","v":1},"n":1)"), std::string::npos) << lines[3];
-  EXPECT_NE(lines[4].find(R"("sel":{"name":"b"},"n":1)"), std::string::npos) << lines[4];
+  EXPECT_NE(lines[0].find(R"("doc":{"_ts":1000,"name":"a","_idx":1})"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[3].find(R"("sel":{"_idx":{"$in":[1]}},"doc":{"name":"a1","v":1},"n":1,"q":{"name":"a"})"), std::string::npos) << lines[3];
+  EXPECT_NE(lines[4].find(R"("sel":{"_idx":{"$in":[2]}},"n":1,"q":{"name":"b"})"), std::string::npos) << lines[4];
   EXPECT_EQ(publishedCount(), 0u) << "nothing goes out while offline";
 }
 
@@ -770,7 +881,7 @@ TEST_P(CloudListTypesSync, EveryWritePathIsPushedRightAwayOnline) {
   }
   std::string firstDoc;
   serializeJson(ops[0]["doc"], firstDoc);
-  EXPECT_EQ(firstDoc, R"({"_ts":1000,"name":"a"})");
+  EXPECT_EQ(firstDoc, R"({"_ts":1000,"name":"a","_idx":1})");
   EXPECT_EQ(cloudSeq("data"), 8);
   EXPECT_EQ(pending("data"), 0);
   // The cloud acknowledges the last op: nothing is resent

@@ -32,6 +32,7 @@
 #include "../filter/filter_processor.h"
 #include "write_listener.h"
 #include "list_writer.h"
+#include "row_ids.h"
 #include "../reader/list_reader.h"
 #include "../reader/timestamp_list_reader.h"
 #include "timestamp_list_writer.h"
@@ -56,9 +57,9 @@ class DBWriteProcessor {
     bool prepareListWrite(String* listName);
     bool createListInternal(String listName, bool isCompact, bool isTimestamp);
     int countJsonRecords(String listName);
-    int updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson);
-    int deleteFromJson(String listName, JsonDocument* filterDoc);
-    int rewriteList(String listName, JsonDocument* filterDoc, const String* updateObjectJson);
+    int updateFromJson(String listName, JsonDocument* filterDoc, String updateObjectJson, DBRowIds* ids);
+    int deleteFromJson(String listName, JsonDocument* filterDoc, DBRowIds* ids);
+    int rewriteList(String listName, JsonDocument* filterDoc, const String* updateObjectJson, DBRowIds* ids);
     bool repairList(String listName);
     bool listLimitReached(String listName);
     // importList phases

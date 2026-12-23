@@ -1255,8 +1255,10 @@ is lost on a reset, and the memory copy is kept in step afterwards.
 Caching applies to plain JSON lists only (`enableCachedList()` returns
 `false` for compact and timestamp lists). Aggregates (`getAggregate()`,
 `getAggregateByGroup()`) always stream from SPIFFS. Replacing a list via
-`importList()`, `importAll()`, or cloud `restoreFromCloud()` unloads the
-list from memory and removes its `.cache` marker.
+`importList()` or `importAll()` unloads the list from memory and removes its
+`.cache` marker. A cloud restore (`restoreFromCloud()` or automatic) only
+drops the memory copy: the cache stays enabled and the next access loads the
+restored records.
 
 Because the heap of an ESP8266/ESP32 is small, the cache is bounded by two
 limits shared by all cached lists:
@@ -1296,7 +1298,7 @@ Behaviour when a limit is reached:
   reset finds its marker and, if the limits and the heap allow it, loads the
   list then. Only the limits are RAM only and go back to their defaults;
   set them in `setup()`. `disableCachedList()`, `deleteList()`,
-  `importList()`, `importAll()`, and `restoreFromCloud()` remove the marker.
+  `importList()`, and `importAll()` remove the marker; a cloud restore keeps it.
 
 The records of a cached list are held as JSON objects (one `JsonDocument`
 per list whose root is an array of the records), not as text. A filter such
@@ -1774,14 +1776,25 @@ The cloud can also request an immediate report at any time by sending `{"__quark
 If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` (`isSyncEnabled`, `maxOplogBytes`, `maxPayloadBytes`, `restoreOnMismatch`, `forceRestore`, `queryTimeoutMs`, `maxInboundBytes`, `maxRestoreBytes`, `restoreTimeoutMs`, `minCloudRequestIntervalMs`, `cloudTasksEnabled`, `taskChunkBytes`) and `coreConfig` (`maxRecord`, `maxRecordSize`, `maxListCount`, `maxCachedList`, `maxCacheRecordsSize`, `filterSize`, `updateCmdSize`), and `listConfig` (`listName`, `type` in `jsonl`/`compact`/`cached`/`timestamp`, `recordCount`, `isListSyncEnabled`, `state`, `seq`, `cloudSeq`, `pending`) is distributed across chunks without document data.
 
 ### Oplog and Rollover
-* `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1}`
+* `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1,"idx":N}`
 * `/__quarkdb__/<list>.oplog`: one line per change, oldest first
   ```
-  {"seq":1,"op":"add","doc":{"name":"alice","age":30}}
-  {"seq":2,"op":"update","sel":{"age":30},"doc":{"name":"alice","age":31},"n":1}
-  {"seq":3,"op":"delete","sel":{"name":"bob"},"n":1}
+  {"seq":1,"op":"add","doc":{"name":"alice","age":30,"_idx":1}}
+  {"seq":2,"op":"update","sel":{"_idx":{"$in":[1]}},"doc":{"name":"alice","age":31},"n":1,"q":{"age":30}}
+  {"seq":3,"op":"delete","sel":{"_idx":{"$in":[1]}},"n":1,"q":{"name":"alice"}}
   {"seq":4,"op":"drop"}
   ```
+  `q`, the selector the change was made with, stays on the device: it is
+  used to replay the change on a restored copy.
+* **Record ids.** Every record of a list with sync enabled is stored with a
+  number under the reserved root key `_idx`: unique in the list, never
+  changed, never used again. Updates and deletes name the changed records to
+  the cloud by it, so the cloud never has to evaluate a data selector. `_idx`
+  is internal: it is left out of `getRecords()` and exports, and one in a
+  document you pass in is ignored. It takes about 10 to 15 bytes per record.
+  Records without one (stored before sync was enabled, imported, or restored
+  from a copy that had none) are all numbered by the first update or delete
+  after that, which is sent as a snapshot.
 * When an append would exceed `maxOplogBytes` the oldest entries are dropped
   (rollover). If the cloud later reports a sequence number that is no longer
   in the oplog, or any other gap is found, the device sends the current
@@ -1816,7 +1829,7 @@ Device to cloud, on `publishTopic`:
 | Message | Meaning |
 |---------|---------|
 | `{"__quarkdb__msg__":true,"type":"query","list":"config","inst":"a1","seq":12,"mid":101}` | What does the cloud hold for this list? `inst` is `""` for a list the device deleted. |
-| `{"__quarkdb__msg__":true,"type":"op","list":"config","inst":"a1","seq":13,"mid":102,"op":"add","doc":{...}}` | One oplog entry. `op` is `add` (`doc`), `update` (`sel`, `doc`, `n`), `delete` (`sel`, `n`) or `drop` (the list was deleted; `inst` is the deleted instance). `sel` is the selector the cloud has to apply with the same matching rules as `getRecords()`. |
+| `{"__quarkdb__msg__":true,"type":"op","list":"config","inst":"a1","seq":13,"mid":102,"op":"add","doc":{...}}` | One oplog entry. `op` is `add` (`doc`), `update` (`sel`, `doc`, `n`), `delete` (`sel`, `n`) or `drop` (the list was deleted; `inst` is the deleted instance). `sel` is always `{"_idx":{"$in":[4,7]}}`: the ids of the `n` changed records, never a data selector. `add` and `snapshot` documents carry their `_idx`; store it and return it unchanged. On `update` each selected record is replaced by `doc` but **keeps its own `_idx`**. |
 | `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":103,"i":0,"last":true,"docs":[...],"crc":3421780262,"count":7}` | Full copy in chunks of at most `maxPayloadBytes`, each with its own `mid`. Chunk `0` replaces the cloud copy; the chunk with `last` commits it at `seq` and carries the integrity check: `count` documents in total and `crc`, the CRC-32 (IEEE, same as zlib's `crc32()`) over every document in compact JSON form followed by `\n`, in order, across all chunks. |
 | `{"__quarkdb__msg__":true,"type":"restore","list":"config","inst":"a1","seq":13,"mid":104}` | Please send your copy as `snapshot` chunks carrying this `mid`. |
 | `{"__quarkdb__msg__":true,"type":"dbStatus","mid":105,"i":0,"last":true,"storage":{...},"syncConfig":{"isSyncEnabled":true,...},"coreConfig":{...},"listConfig":[...]}` | Device status report sent every 30s by `reportStatus()` or immediately on `getReport`. `syncConfig.isSyncEnabled` reflects `isSyncEnabled()`. Chunked via `i`/`last` when exceeding `maxPayloadBytes` (`storage`/`syncConfig`/`coreConfig` on chunk `0`; `listConfig` entries across chunks without record data). |
@@ -1827,7 +1840,7 @@ Cloud to device, on `subscribeTopic`:
 | `{"__quarkdb__msg__":true,"type":"status","list":"config","inst":"a1","seq":10,"mid":101}` | Answer to the `query` with that `mid`, acted on only while the device waits for it. `inst` `""` means the cloud has no copy. The device classifies `inst` against its current id, its history of deleted ids and the `lost` flag (table above) and sends the missing ops, a snapshot, a `restore` or a `drop`. Same instance and `seq` equal: nothing to do. |
 | `{"__quarkdb__msg__":true,"type":"ack","list":"config","mid":102}` | Acknowledges the message published with that `mid` (`inst` optional, must match if present). Moves the known cloud position forward to the seq that message carried, never backwards; never triggers a resend. |
 | `{"__quarkdb__msg__":true,"type":"request","list":"config","inst":"a1","from":34,"to":45}` | The cloud found a gap and asks for a range. Handled like a `status` with `seq` = `from - 1`: the device replays from `from` to its latest entry, or sends a snapshot when its oplog no longer reaches back to `from` (rolled over) or `from` is beyond what it ever issued. Throttled by `minCloudRequestIntervalMs`. |
-| `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":104,"i":0,"last":true,"docs":[...],"crc":...,"count":...}` | Answer to `restore`, same shape as above, every chunk carrying the `mid` of the `restore`. Chunks must arrive in order starting at `0`; `inst` is read from chunk `0`. The last chunk must carry `crc` and `count` computed as above; the device compares them with what it staged and installs the copy only on a match. Documents are compacted by the device before hashing, so the cloud's wire formatting does not matter, but the documents must be the compact strings it received from the device (key order and number formatting are part of the checksum). |
+| `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":104,"i":0,"last":true,"listType":"compact","docs":[...],"crc":...,"count":...}` | Answer to `restore`, same shape as above, every chunk carrying the `mid` of the `restore`. Chunks must arrive in order starting at `0`; `inst` is read from chunk `0`. The last chunk must carry `crc` and `count` computed as above; the device compares them with what it staged and installs the copy only on a match. Documents are compacted by the device before hashing, so the cloud's wire formatting does not matter, but the documents must be the compact strings it received from the device (key order and number formatting are part of the checksum). `listType` (chunk `0`) is the type of the backed up list as last reported in `dbStatus` (`listConfig[].type`); the device restores the list as that type. |
 | `{"__quarkdb__msg__":true,"type":"getReport"}` | Asks the device to immediately publish `dbStatus` (bypassing and resetting the 30-second `reportStatus()` timer). |
 
 For any issue please reach out to support@quarkifi.com or raise an issue
@@ -2075,8 +2088,16 @@ that rolled out of the oplog (`maxOplogBytes`) cannot be replayed and are
 reported with a `WARN:` line. Importing the list (`importList`,
 `importAll`, `pushImport`) while a restore is pending cancels the restore.
 
-The restored copy keeps the form of the local list, so every list form is
-backed up and restored the same way:
+The list is restored as the type the cloud sends in `listType` of chunk `0`,
+whatever type the local list has: `jsonl`, `cached`, `compact` or
+`timestamp`. The cloud knows it from the `type` of the list in `listConfig`
+of the `dbStatus` reports. It should store that type with its copy only while
+the entry has `"state":2` (in sync): after a flash wipe the recreated list
+may be reported with another type before it was restored. `jsonl` does not
+switch off the cache of a list that is cached locally. Without a `listType`
+(or with an unknown one) the form of the local list is kept (the last known
+one if the flash was formatted while the sketch runs). The list has to exist
+or be known to the device, see above. The documents are the same for all:
 * a plain JSON list gets the documents as JSON lines;
 * a compact list stays compact (the documents are written as MessagePack
   frames behind the compact header);
@@ -2114,14 +2135,25 @@ The cloud can also request an immediate report at any time by sending `{"__quark
 If the payload exceeds `maxPayloadBytes` (or the transport's buffer limit), `dbStatus` is split into chunked messages carrying `i` (0-based chunk index) and `last` (`true` on the final chunk); chunk `0` carries `storage`, `syncConfig` (`isSyncEnabled`, `maxOplogBytes`, `maxPayloadBytes`, `restoreOnMismatch`, `forceRestore`, `queryTimeoutMs`, `maxInboundBytes`, `maxRestoreBytes`, `restoreTimeoutMs`, `minCloudRequestIntervalMs`, `cloudTasksEnabled`, `taskChunkBytes`) and `coreConfig` (`maxRecord`, `maxRecordSize`, `maxListCount`, `maxCachedList`, `maxCacheRecordsSize`, `filterSize`, `updateCmdSize`), and `listConfig` (`listName`, `type` in `jsonl`/`compact`/`cached`/`timestamp`, `recordCount`, `isListSyncEnabled`, `state`, `seq`, `cloudSeq`, `pending`) is distributed across chunks without document data.
 
 ### Oplog and Rollover
-* `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1}`
+* `/__quarkdb__/<list>.sync`: `{"inst":"...","seq":N,"restore":R,"hist":"id1,id2","lost":1,"idx":N}`
 * `/__quarkdb__/<list>.oplog`: one line per change, oldest first
   ```
-  {"seq":1,"op":"add","doc":{"name":"alice","age":30}}
-  {"seq":2,"op":"update","sel":{"age":30},"doc":{"name":"alice","age":31},"n":1}
-  {"seq":3,"op":"delete","sel":{"name":"bob"},"n":1}
+  {"seq":1,"op":"add","doc":{"name":"alice","age":30,"_idx":1}}
+  {"seq":2,"op":"update","sel":{"_idx":{"$in":[1]}},"doc":{"name":"alice","age":31},"n":1,"q":{"age":30}}
+  {"seq":3,"op":"delete","sel":{"_idx":{"$in":[1]}},"n":1,"q":{"name":"alice"}}
   {"seq":4,"op":"drop"}
   ```
+  `q`, the selector the change was made with, stays on the device: it is
+  used to replay the change on a restored copy.
+* **Record ids.** Every record of a list with sync enabled is stored with a
+  number under the reserved root key `_idx`: unique in the list, never
+  changed, never used again. Updates and deletes name the changed records to
+  the cloud by it, so the cloud never has to evaluate a data selector. `_idx`
+  is internal: it is left out of `getRecords()` and exports, and one in a
+  document you pass in is ignored. It takes about 10 to 15 bytes per record.
+  Records without one (stored before sync was enabled, imported, or restored
+  from a copy that had none) are all numbered by the first update or delete
+  after that, which is sent as a snapshot.
 * When an append would exceed `maxOplogBytes` the oldest entries are dropped
   (rollover). If the cloud later reports a sequence number that is no longer
   in the oplog, or any other gap is found, the device sends the current
@@ -2176,7 +2208,7 @@ Device to cloud, on `publishTopic`:
 | Message | Meaning |
 |---------|---------|
 | `{"__quarkdb__msg__":true,"type":"query","list":"config","inst":"a1","seq":12,"mid":101}` | What does the cloud hold for this list? `inst` is `""` for a list the device deleted. |
-| `{"__quarkdb__msg__":true,"type":"op","list":"config","inst":"a1","seq":13,"mid":102,"op":"add","doc":{...}}` | One oplog entry. `op` is `add` (`doc`), `update` (`sel`, `doc`, `n`), `delete` (`sel`, `n`) or `drop` (the list was deleted; `inst` is the deleted instance). `sel` is the selector the cloud has to apply with the same matching rules as `getRecords()`. |
+| `{"__quarkdb__msg__":true,"type":"op","list":"config","inst":"a1","seq":13,"mid":102,"op":"add","doc":{...}}` | One oplog entry. `op` is `add` (`doc`), `update` (`sel`, `doc`, `n`), `delete` (`sel`, `n`) or `drop` (the list was deleted; `inst` is the deleted instance). `sel` is always `{"_idx":{"$in":[4,7]}}`: the ids of the `n` changed records, never a data selector. `add` and `snapshot` documents carry their `_idx`; store it and return it unchanged. On `update` each selected record is replaced by `doc` but **keeps its own `_idx`**. |
 | `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":103,"i":0,"last":true,"docs":[...],"crc":3421780262,"count":7}` | Full copy in chunks of at most `maxPayloadBytes`, each with its own `mid`. Chunk `0` replaces the cloud copy; the chunk with `last` commits it at `seq` and carries the integrity check: `count` documents in total and `crc`, the CRC-32 (IEEE, same as zlib's `crc32()`) over every document in compact JSON form followed by `\n`, in order, across all chunks. |
 | `{"__quarkdb__msg__":true,"type":"restore","list":"config","inst":"a1","seq":13,"mid":104}` | Please send your copy as `snapshot` chunks carrying this `mid`. |
 | `{"__quarkdb__msg__":true,"type":"dbStatus","mid":105,"i":0,"last":true,"storage":{...},"syncConfig":{"isSyncEnabled":true,...},"coreConfig":{...},"listConfig":[...]}` | Device status report sent every 30s by `reportStatus()` or immediately on `getReport`. `syncConfig.isSyncEnabled` reflects `isSyncEnabled()`. Chunked via `i`/`last` when exceeding `maxPayloadBytes` (`storage`/`syncConfig`/`coreConfig` on chunk `0`; `listConfig` entries across chunks without record data). |
@@ -2188,7 +2220,7 @@ Cloud to device, on `subscribeTopic`:
 | `{"__quarkdb__msg__":true,"type":"status","list":"config","inst":"a1","seq":10,"mid":101}` | Answer to the `query` with that `mid`, acted on only while the device waits for it. `inst` `""` means the cloud has no copy. The device classifies `inst` against its current id, its history of deleted ids and the `lost` flag (table above) and sends the missing ops, a snapshot, a `restore` or a `drop`. Same instance and `seq` equal: nothing to do. |
 | `{"__quarkdb__msg__":true,"type":"ack","list":"config","mid":102}` | Acknowledges the message published with that `mid` (`inst` optional, must match if present). Moves the known cloud position forward to the seq that message carried, never backwards; never triggers a resend. |
 | `{"__quarkdb__msg__":true,"type":"request","list":"config","inst":"a1","from":34,"to":45}` | The cloud found a gap and asks for a range. Handled like a `status` with `seq` = `from - 1`: the device replays from `from` to its latest entry, or sends a snapshot when its oplog no longer reaches back to `from` (rolled over) or `from` is beyond what it ever issued. Throttled by `minCloudRequestIntervalMs`. |
-| `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":104,"i":0,"last":true,"docs":[...],"crc":...,"count":...}` | Answer to `restore`, same shape as above, every chunk carrying the `mid` of the `restore`. Chunks must arrive in order starting at `0`; `inst` is read from chunk `0`. The last chunk must carry `crc` and `count` computed as above; the device compares them with what it staged and installs the copy only on a match. Documents are compacted by the device before hashing, so the cloud's wire formatting does not matter, but the documents must be the compact strings it received from the device (key order and number formatting are part of the checksum). |
+| `{"__quarkdb__msg__":true,"type":"snapshot","list":"config","inst":"a1","seq":13,"mid":104,"i":0,"last":true,"listType":"compact","docs":[...],"crc":...,"count":...}` | Answer to `restore`, same shape as above, every chunk carrying the `mid` of the `restore`. Chunks must arrive in order starting at `0`; `inst` is read from chunk `0`. The last chunk must carry `crc` and `count` computed as above; the device compares them with what it staged and installs the copy only on a match. Documents are compacted by the device before hashing, so the cloud's wire formatting does not matter, but the documents must be the compact strings it received from the device (key order and number formatting are part of the checksum). `listType` (chunk `0`) is the type of the backed up list as last reported in `dbStatus` (`listConfig[].type`); the device restores the list as that type. |
 | `{"__quarkdb__msg__":true,"type":"getReport"}` | Asks the device to immediately publish `dbStatus` (bypassing and resetting the 30-second `reportStatus()` timer). |
 | `{"__quarkdb__msg__":true,"type":"pushImport","taskId":"t42","url":"https://...","user":"u","pass":"p","lists":["config"]}` | Download the archive at `url` and import it (only `lists` when given). Accepted whether or not sync is enabled. |
 | `{"__quarkdb__msg__":true,"type":"pushExport","taskId":"t43","url":"https://...","user":"u","pass":"p"}` | Export (only `lists` when given) and upload to `url`. |

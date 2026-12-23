@@ -128,6 +128,7 @@ int DBReadProcessor::queryJson(String listName, JsonDocument* filterDoc, JsonDoc
     if (mismatch) {
       continue;
     } else if (++rowCount <= limitRows) {
+      record.remove(__QUARKDB_ROW_ID_KEY__);
       results.add(record.as<JsonVariantConst>());
     }
   }
@@ -332,7 +333,12 @@ int DBReadProcessor::exportListRecords(String listName, DBListWriter* writer) {
     if (status == QUARKDB_RECORD_SKIP) {
       continue;
     }
-    bool written = copyLines ? writer->writeJsonLine(jsonString) : writer->writeRecord(record.as<JsonVariantConst>());
+    // Row ids are internal: a line holding one is written again without it
+    bool numbered = !record[__QUARKDB_ROW_ID_KEY__].isUnbound();
+    if (numbered) {
+      record.remove(__QUARKDB_ROW_ID_KEY__);
+    }
+    bool written = copyLines && !numbered ? writer->writeJsonLine(jsonString) : writer->writeRecord(record.as<JsonVariantConst>());
     if (!written) {
       reader.close();
       return -1;
@@ -437,6 +443,7 @@ int DBReadProcessor::measureListSection(DBArchiveEntry* entry) {
     if (status == QUARKDB_RECORD_SKIP) {
       continue;
     }
+    record.remove(__QUARKDB_ROW_ID_KEY__);
     size_t frameSize = DBFormatUtils::frameSize(record.as<JsonVariantConst>());
     if (frameSize == 0) {
       Serial.println("ERROR:Record cannot be exported ->" + entry->name);
@@ -497,6 +504,7 @@ bool DBReadProcessor::writeListSection(DBHashPrint* out, String listName, uint32
     if (status == QUARKDB_RECORD_SKIP) {
       continue;
     }
+    record.remove(__QUARKDB_ROW_ID_KEY__);
     if (!DBFormatUtils::writeFrame(*out, record.as<JsonVariantConst>())) {
       return false;
     }

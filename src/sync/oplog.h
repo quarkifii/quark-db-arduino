@@ -37,10 +37,17 @@
 //      lost     1 when the list file disappeared without deleteList() and
 //               was created again: the cloud copy of the same incarnation
 //               is the better one and may be restored
+//      idx      every record id ("_idx", see writer/row_ids.h) below it may
+//               have been given out. Written ahead in steps of
+//               __QUARKDB_SYNC_ROW_ID_STEP__, so no id is ever used twice
 //  - "<list>.oplog" one JSON line per change, oldest first:
-//      {"seq":5,"op":"add","doc":{...}}
-//      {"seq":6,"op":"update","sel":{...},"doc":{...},"n":2}
-//      {"seq":7,"op":"delete","sel":{...},"n":1}
+//      {"seq":5,"op":"add","doc":{...,"_idx":9}}
+//      {"seq":6,"op":"update","sel":{"_idx":{"$in":[4,7]}},"doc":{...},"n":2,"q":{...}}
+//      {"seq":7,"op":"delete","sel":{"_idx":{"$in":[9]}},"n":1,"q":{...}}
+//    "q" is the selector the change was made with. It never leaves the
+//    device: it replays the change on a restored copy, whose records have
+//    other ids. An update or delete without "sel" touched records that had
+//    no id yet; the cloud gets a snapshot instead.
 //      {"seq":8,"op":"drop"}
 //    The oplog is capped at maxBytes: when an append would exceed it, the
 //    oldest lines are dropped (rollover). Missing sequence numbers are
@@ -84,7 +91,11 @@ struct SyncListState {
   long seq;
   int8_t restore;
   bool lost;
+  long rowIdLimit;   // "idx", 0 if not written yet
   // runtime only
+  long nextRowId;    // next free record id, 0 = not known: found by reading the list
+  uint8_t format;    // QUARKDB_SYNC_FORMAT_* the list had when it was last seen on flash, so a
+                     // restore keeps it when the file is gone (see DBOplog::rememberFormat)
   uint8_t state;
   long cloudSeq;     // last seq the cloud is known to have, -1 if unknown
   unsigned long queriedAt;       // millis() of the last query, to time out a missing answer
@@ -111,7 +122,10 @@ struct SyncListState {
   bool restoreAuto;              // the pending restore was started by a status, not restoreFromCloud()
   bool autoRestoreFailed;        // an automatic restore failed: not tried again until the next
                                  // syncCloud() or restoreFromCloud()
-  uint8_t restoreFormat;         // QUARKDB_SYNC_FORMAT_* of the local list, fixed at chunk 0
+  uint8_t restoreFormat;         // QUARKDB_SYNC_FORMAT_* the copy is written in, fixed at chunk 0:
+                                 // the cloud's "listType", or the local list's form without one
+  bool restoreCached;            // the backed up list was a cached one
+  long restoreMaxRowId;          // highest "_idx" staged
   long long restoreLastTs;       // timestamp lists: "_ts" of the last staged record
   bool used;
 };
@@ -155,10 +169,20 @@ class DBOplog {
     static void rememberSent(SyncListState* state, unsigned long mid, long seq);
     static long seqOfSent(const SyncListState* state, unsigned long mid);
     static void forgetSent(SyncListState* state);
+    // Storage form of the list on flash, or the remembered one if the list is gone
+    uint8_t rememberFormat(SyncListState* state);
     // Persist the metadata fields of a state
     bool save(SyncListState* state);
     // Append a change. Returns its sequence number, or -1 if the list is not synced
-    long append(const String& listName, const char* op, const String* selectorJson, const String* docJson, int count);
+    // rowIds: "sel" for the cloud (NULL or "" if there is none), selectorJson: "q"
+    long append(const String& listName, const char* op, const String* rowIds, const String* docJson, int count,
+                const String* selectorJson = NULL);
+    // What the cloud gets of an oplog line: all but "q". False if the entry
+    // does not tell the changed records by id, so it cannot be sent
+    static bool messageOf(const String& line, String* message);
+    // Record ids: count more were given out / the list holds ids up to highest
+    void useRowIds(SyncListState* state, int count);
+    void raiseRowIds(SyncListState* state, long highest);
     bool clearLog(const String& listName);
     // Open the oplog for reading, oldest entry first
     File openLog(const String& listName);

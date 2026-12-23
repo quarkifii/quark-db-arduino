@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/bash
 # Copyright (c) 2024-2026 Quarkifi Technologies Pvt Ltd
 # SPDX-License-Identifier: MIT
 # See LICENSE at the repository root for the full license text.

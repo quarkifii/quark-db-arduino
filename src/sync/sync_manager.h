@@ -36,10 +36,14 @@
 //           the doc's other fields; with "_ts": the single match moves to
 //           that "_ts" (replacing a record already there)
 //   delete  as for any list
+// The cloud learns the type of a list from the "type" of its "listConfig"
+// entry in the dbStatus reports ("jsonl", "cached", "compact", "timestamp").
+// It sends the type back as "listType" in chunk 0 of a restore: the list is
+// then restored as that type, whatever the local list is.
 // A timestamp snapshot lists its records in ascending "_ts" order, "_ts"
 // first; a restore into a timestamp list must too (ascending, unique, valid
-// "_ts" and at least one other field) or it is refused. A restore keeps the
-// local list's form (compact lists stay compact) and is refused when it
+// "_ts" and at least one other field) or it is refused. A restore
+// without a "listType" keeps the local list's form. It is refused when it
 // holds more than maxRecords documents.
 //
 // Device -> cloud (publishTopic)
@@ -143,6 +147,8 @@ class DBSyncManager : public DBWriteListener {
     bool publish(const String& payload);
     String header(const char* type, const String& listName, const String& inst, unsigned long mid);
     uint8_t listFormat(const String& listName);
+    long highestRowId(const String& listName);
+    bool installRestored(SyncListState* state, const String& restoreFile);
     String statusHeader(long chunk, unsigned long mid);
     String statusMetaJson();
     String listStatusJson(const String& listName);
@@ -200,8 +206,10 @@ class DBSyncManager : public DBWriteListener {
     static bool topicMatches(const char* filter, const char* topic);
     // DBWriteListener
     void onRecordAdded(const String& listName, const String& docJson);
-    void onRecordsUpdated(const String& listName, const String& selectorJson, const String& docJson, int count);
-    void onRecordsDeleted(const String& listName, const String& selectorJson, int count);
+    void onRecordsUpdated(const String& listName, const String& rowIds, const String& selectorJson, const String& docJson, int count);
+    void onRecordsDeleted(const String& listName, const String& rowIds, const String& selectorJson, int count);
+    long nextRowId(const String& listName);
+    void useRowIds(const String& listName, int count);
     void onListDeleted(const String& listName);
     void onListCreated(const String& listName);
     void onListReplaced(const String& listName);

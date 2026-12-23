@@ -91,5 +91,8 @@ int DBBaseListReader::finishResult(String& resultText, JsonDocument* result, int
     Serial.println("Not enough size or incorrect json document");
     return -1;
   }
+  for (JsonVariant record : result->as<JsonArray>()) {
+    record.remove(__QUARKDB_ROW_ID_KEY__);  // internal, see writer/row_ids.h
+  }
   return rowCount;
 }

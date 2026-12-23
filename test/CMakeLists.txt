@@ -80,5 +80,49 @@ function(add_quarkdb_test_target platform)
   gtest_discover_tests(${target} TEST_PREFIX "${platform}.")
 endfunction()
 
-add_quarkdb_test_target(esp8266)
-add_quarkdb_test_target(esp32)
+# Live cloud tests (run_cloud_tests.sh): the same mocked device, but with the
+# real PubSubClient on a real socket, against a running cloud server. Built
+# instead of the unit tests, which need the mocked PubSubClient.
+option(QUARKDB_CLOUD_TESTS "Build the live cloud tests instead of the unit tests" OFF)
+set(PUBSUBCLIENT_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../PubSubClient/src"
+    CACHE PATH "Path to PubSubClient's src directory (live cloud tests only)")
+
+function(add_quarkdb_cloud_test_target platform)
+  set(target quarkdb_cloud_tests_${platform})
+  file(GLOB CLOUD_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cloud/*.cpp")
+  add_executable(${target}
+    ${QUARKDB_SOURCES}
+    ${CLOUD_TEST_SOURCES}
+    ${PUBSUBCLIENT_SRC_DIR}/PubSubClient.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/mocks/mock_globals.cpp)
+  # Third-party source: don't fail on its warnings.
+  set_source_files_properties(${PUBSUBCLIENT_SRC_DIR}/PubSubClient.cpp PROPERTIES COMPILE_OPTIONS "-w")
+  string(TOUPPER ${platform} PLATFORM_DEFINE)
+  target_compile_definitions(${target} PRIVATE
+    ${PLATFORM_DEFINE}
+    QUARKDB_TEST_PLATFORM="${platform}"
+    ARDUINOJSON_ENABLE_ARDUINO_STRING=1
+    ARDUINOJSON_ENABLE_ARDUINO_PRINT=1
+    ARDUINOJSON_ENABLE_ARDUINO_STREAM=1)
+  # cloud/mocks (socket Client) and the real PubSubClient hide their doubles
+  # in mocks/, so both must come first.
+  target_include_directories(${target} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/cloud/mocks
+    ${PUBSUBCLIENT_SRC_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/mocks
+    ${QUARKDB_SRC_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/unit)
+  target_include_directories(${target} SYSTEM PRIVATE ${ARDUINOJSON_SRC_DIR})
+  target_compile_options(${target} PRIVATE -Wall -Werror
+    -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g)
+  target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+  target_link_libraries(${target} PRIVATE GTest::gtest)
+endfunction()
+
+if(QUARKDB_CLOUD_TESTS)
+  add_quarkdb_cloud_test_target(esp8266)
+  add_quarkdb_cloud_test_target(esp32)
+else()
+  add_quarkdb_test_target(esp8266)
+  add_quarkdb_test_target(esp32)
+endif()

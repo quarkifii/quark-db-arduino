@@ -104,6 +104,10 @@ SyncListState* DBOplog::allocate(const String& listName) {
       s->seq = 0;
       s->restore = QUARK_RESTORE_INHERIT;
       s->lost = false;
+      s->rowIdLimit = 0;
+      s->nextRowId = 0;
+      s->restoreMaxRowId = 0;
+      s->format = QUARKDB_SYNC_FORMAT_JSON;
       s->state = QUARK_SYNC_UNKNOWN;
       s->cloudSeq = -1;
       s->queriedAt = 0;
@@ -125,6 +129,7 @@ SyncListState* DBOplog::allocate(const String& listName) {
       s->restoreAuto = false;
       s->autoRestoreFailed = false;
       s->restoreFormat = 0;
+      s->restoreCached = false;
       s->restoreLastTs = -1;
       return s;
     }
@@ -172,6 +177,12 @@ bool DBOplog::load(SyncListState* state) {
   state->seq = doc["seq"] | 0L;
   state->restore = (int8_t)(doc["restore"] | (int)QUARK_RESTORE_INHERIT);
   state->lost = (doc["lost"] | 0) != 0;
+  state->rowIdLimit = doc["idx"] | 0L;
+  if (state->rowIdLimit < 0) {
+    state->rowIdLimit = 0;
+  }
+  state->nextRowId = state->rowIdLimit;
+  rememberFormat(state);
   long last = lastSeqInLog(state->name);
   if (last > state->seq) {
     state->seq = last;
@@ -191,6 +202,18 @@ bool DBOplog::load(SyncListState* state) {
   return true;
 }
 
+// The files of a list tell its storage form. If they disappeared (flash
+// formatted while running, file lost) the form they last had is kept, so
+// that a restore writes the list back as what it was.
+uint8_t DBOplog::rememberFormat(SyncListState* state) {
+  if (dbUtils->isTimestampList(state->name)) {
+    state->format = QUARKDB_SYNC_FORMAT_TIMESTAMP;
+  } else if (SPIFFS.exists(dbUtils->getListFileName(state->name)) || SPIFFS.exists(dbUtils->getNewFileName(state->name))) {
+    state->format = dbUtils->isCompactList(state->name) ? QUARKDB_SYNC_FORMAT_COMPACT : QUARKDB_SYNC_FORMAT_JSON;
+  }
+  return state->format;
+}
+
 bool DBOplog::save(SyncListState* state) {
   String json = "{\"inst\":\"" + state->inst + "\",\"seq\":" + String(state->seq) +
                 ",\"restore\":" + String((int)state->restore);
@@ -199,6 +222,9 @@ bool DBOplog::save(SyncListState* state) {
   }
   if (state->lost) {
     json += ",\"lost\":1";
+  }
+  if (state->rowIdLimit > 0) {
+    json += ",\"idx\":" + String(state->rowIdLimit);
   }
   json += "}";
   File file = SPIFFS.open(dbUtils->getSyncMetaFileName(state->name), "w");
@@ -256,6 +282,7 @@ bool DBOplog::enable(const String& listName, QuarkRestoreMode restore) {
     clearLog(listName);
   }
   s->restore = (int8_t)restore;
+  rememberFormat(s);
   if (!save(s)) {
     s->used = false;
     return false;
@@ -331,6 +358,7 @@ bool DBOplog::markLost(const String& listName) {
     return false;
   }
   s->lost = true;
+  rememberFormat(s);  // may have been created again in another form
   s->state = QUARK_SYNC_UNKNOWN;
   s->cloudSeq = -1;
   return save(s);
@@ -461,21 +489,25 @@ bool DBOplog::rollover(const String& listName, size_t keepBytes) {
   return ok;
 }
 
-long DBOplog::append(const String& listName, const char* op, const String* selectorJson, const String* docJson, int count) {
+long DBOplog::append(const String& listName, const char* op, const String* rowIds, const String* docJson, int count,
+                     const String* selectorJson) {
   SyncListState* s = get(listName);
   if (s == NULL || s->inst.length() == 0) {
     return -1;
   }
   long seq = s->seq + 1;
   String line = "{\"seq\":" + String(seq) + ",\"op\":\"" + op + "\"";
-  if (selectorJson != NULL) {
-    line += ",\"sel\":" + *selectorJson;
+  if (rowIds != NULL && rowIds->length() > 0) {
+    line += ",\"sel\":" + *rowIds;
   }
   if (docJson != NULL) {
     line += ",\"doc\":" + *docJson;
   }
   if (count >= 0) {
     line += ",\"n\":" + String(count);
+  }
+  if (selectorJson != NULL) {
+    line += ",\"q\":" + *selectorJson;  // last, see messageOf()
   }
   line += "}";
   size_t lineBytes = line.length() + 2;
@@ -509,6 +541,65 @@ long DBOplog::append(const String& listName, const char* op, const String* selec
     save(s);
   }
   return seq;
+}
+
+// "q" is written last, so everything from its key on is cut off. The key is
+// looked for at the root of the entry only: documents may hold a "q" too.
+bool DBOplog::messageOf(const String& line, String* message) {
+  JsonDocument entry;
+  if (deserializeJson(entry, line)) {
+    return false;  // torn line (power loss mid-append)
+  }
+  String op = entry["op"] | "";
+  if ((op == "update" || op == "delete") && entry["sel"][__QUARKDB_ROW_ID_KEY__].isNull()) {
+    return false;
+  }
+  *message = line;
+  if (entry["q"].isNull()) {
+    return true;
+  }
+  int depth = 0;
+  bool text = false;
+  for (unsigned int i = 0; i < line.length(); i++) {
+    char c = line[i];
+    if (text) {
+      if (c == '\\') {
+        i++;
+      } else if (c == '"') {
+        text = false;
+      }
+    } else if (c == '"') {
+      if (depth == 1 && line.startsWith("\"q\":", i) && line[i - 1] == ',') {
+        *message = line.substring(0, i - 1) + "}";
+        return true;
+      }
+      text = true;
+    } else if (c == '{' || c == '[') {
+      depth++;
+    } else if (c == '}' || c == ']') {
+      depth--;
+    }
+  }
+  return false;
+}
+
+// The limit is on flash before an id below it is stored in a record
+void DBOplog::useRowIds(SyncListState* s, int count) {
+  s->nextRowId += count;
+  if (s->nextRowId > s->rowIdLimit) {
+    s->rowIdLimit = s->nextRowId + __QUARKDB_SYNC_ROW_ID_STEP__;
+    save(s);
+  }
+}
+
+// The caller saves the metadata
+void DBOplog::raiseRowIds(SyncListState* s, long highest) {
+  if (highest >= s->nextRowId) {
+    s->nextRowId = highest + 1;
+    if (s->nextRowId > s->rowIdLimit) {
+      s->rowIdLimit = s->nextRowId;
+    }
+  }
 }
 
 // Every "<list>.sync" file on flash becomes a cached state

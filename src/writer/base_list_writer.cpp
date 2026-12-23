@@ -43,12 +43,12 @@ bool DBBaseListWriter::writeLine(File& file, const String& line) {
   return file.println(line) == line.length() + 2;
 }
 
-int DBBaseListWriter::deleteRecords(String listName, JsonDocument* filterDoc) {
-  return rewriteMatches(listName, filterDoc, NULL);
+int DBBaseListWriter::deleteRecords(String listName, JsonDocument* filterDoc, DBRowIds* ids) {
+  return rewriteMatches(listName, filterDoc, NULL, ids);
 }
 
 // Number of records matching the selector; -1 on a read error
-int DBBaseListWriter::countMatches(String listName, JsonDocument* filterDoc) {
+int DBBaseListWriter::countMatches(String listName, JsonDocument* filterDoc, long* rowId) {
   File dataFile = SPIFFS.open(dbUtils->getListFileName(listName), "r");
   if (!dataFile) {
     Serial.println("Error opening file for reading");
@@ -60,6 +60,7 @@ int DBBaseListWriter::countMatches(String listName, JsonDocument* filterDoc) {
   while (reader->nextRecordLine(dataFile, &line, NULL, NULL)) {
     if (reader->matches(filter, line)) {
       matchCount++;
+      *rowId = DBRowIds::idOf(line);
     }
   }
   dataFile.close();
@@ -199,7 +200,7 @@ bool DBBaseListWriter::commitRewrite(String listName, bool writeOk, bool changed
 // (updateObject NULL) or replaced by the line replacementLine() gives.
 // Other records keep their place; lines that are not valid records are
 // dropped. Returns the number of matches, -1 on failure.
-int DBBaseListWriter::rewriteMatches(String listName, JsonDocument* filterDoc, JsonObject* updateObject) {
+int DBBaseListWriter::rewriteMatches(String listName, JsonDocument* filterDoc, JsonObject* updateObject, DBRowIds* ids) {
   File dataFile;
   File tempFile;
   if (!beginRewrite(listName, &dataFile, &tempFile)) {
@@ -213,13 +214,19 @@ int DBBaseListWriter::rewriteMatches(String listName, JsonDocument* filterDoc, J
   String line;
   long long timestamp = QUARKDB_TS_OPEN_START;
   while (writeOk && reader->nextRecordLine(dataFile, &line, &timestamp, NULL)) {
+    long id = DBRowIds::idOf(line);
     if (reader->matches(filter, line)) {
       matchCount++;
+      ids->matched(id);
       if (updateObject == NULL) {
         continue;
       }
-      replacementLine(updateObject, timestamp, &line);
+      String replaced;
+      replacementLine(updateObject, timestamp, &replaced);
+      line = ids->replacement(replaced, id);
       Serial.println(" updating object" + String(matchCount));
+    } else {
+      line = ids->untouched(line, id);
     }
     writeOk = writeLine(tempFile, line);
     kept++;
@@ -227,6 +234,9 @@ int DBBaseListWriter::rewriteMatches(String listName, JsonDocument* filterDoc, J
   }
   dataFile.close();
   tempFile.close();
+  if (matchCount > 0) {
+    ids->commit();
+  }
   if (!commitRewrite(listName, writeOk, matchCount > 0, kept, lastKept)) {
     return -1;
   }

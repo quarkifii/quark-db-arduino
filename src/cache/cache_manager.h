@@ -81,6 +81,7 @@ class DBCacheManager {
     CachedList* registerList(const String& listName);
     int loadedCount();
     size_t usedBytes();
+    bool writeMarker(const String& listName);
     bool load(CachedList* list);
     void unload(CachedList* list);
     void enforceLimits();
@@ -105,6 +106,7 @@ class DBCacheManager {
     bool ensureLoaded(String listName);
     void invalidate(String listName);
     void removeList(String listName);
+    void restoreMarker(String listName);
     // reads served from memory (list must be cached)
     int getRecordCount(String listName);
     int getRecords(String listName, JsonObject filter, JsonDocument* resultDoc, int limitRows);
