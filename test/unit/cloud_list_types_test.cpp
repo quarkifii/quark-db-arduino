@@ -557,6 +557,75 @@ TEST_F(CloudListTypesTest, RestoreIntoACompactListKeepsItCompact) {
   EXPECT_EQ(findNames("packed", "{}"), (Names{"b"}));
 }
 
+// Restoring a cached list keeps caching enabled (currently fails because
+// DBSyncManager::handleSnapshot() calls cacheManager->removeList()).
+TEST_F(CloudListTypesTest, RestoreIntoACachedListKeepsCacheEnabled) {
+  syncedOnline("mem", Form::Json);
+  ASSERT_TRUE(db.enableCachedList("mem"));
+  ASSERT_TRUE(db.isCachedListEnabled("mem"));
+  ASSERT_TRUE(add("mem", R"({"name":"old"})"));
+
+  requestRestore("mem");
+  ASSERT_TRUE(cloudSends(snapshotJson("mem", "c1", 7, 0, true, R"([{"name":"a","n":1},{"name":"b","n":2}])")));
+  EXPECT_EQ(findNames("mem", "{}"), (Names{"a", "b"}));
+  EXPECT_TRUE(db.isCachedListEnabled("mem"));
+  EXPECT_TRUE(SPIFFS.exists(cachePath("mem").c_str()));
+}
+
+// Lost timestamp list recovery + replaying a local add whose "_ts" already
+// exists in the cloud copy: the device replaces the record in place (staying
+// sorted and unique) and flags the replayed op with "ts":true. If a buggy
+// cloud instead appends that "_ts" to the end, a later restore refuses it.
+TEST_F(CloudListTypesTest, TimestampLostListReplayReplacesExistingTsAndRefusesCloudDuplicate) {
+  const BackedUpList cloud = backupList(Form::Timestamp, /*ascending=*/true);
+  ASSERT_EQ(cloud.docs.size(), 3u);
+
+  // Local list files are lost, recreated as timestamp, and seeded with "_ts":1000
+  SPIFFS.remove(listPath("data").c_str());
+  SPIFFS.remove(tsMarkerPath("data").c_str());
+  config.restoreOnMismatch = true;
+  reboot();
+  ASSERT_TRUE(db.createTimedList("data"));
+  ASSERT_TRUE(add("data", R"({"_ts":1000,"name":"a-new"})"));
+  clearPublished();
+
+  ASSERT_EQ(connectAndSync(), 1);
+  ASSERT_TRUE(cloudSends(statusJson("data", cloud.inst, cloud.seq)));
+  ASSERT_EQ(state("data"), "restoring");
+  clearPublished();
+  ASSERT_TRUE(cloudSends(typedSnapshotJson("data", cloud.inst, cloud.seq, cloud.docs, Form::Timestamp)));
+
+  EXPECT_TRUE(db.isTimestampList("data"));
+  EXPECT_EQ(db.getRecordCount("data"), 3);
+  EXPECT_EQ(findNames("data", "{}"), (Names{"a-new", "b", "c"}));
+  ASSERT_EQ(types(), (std::vector<std::string>{"op"}));
+  EXPECT_EQ(message(0)["op"], "add");
+  EXPECT_EQ(message(0)["ts"], true);
+  EXPECT_EQ(message(0)["doc"]["_ts"], 1000);
+
+  // If the cloud appended the replayed "_ts":1000 at the end instead of replacing,
+  // a subsequent force restore refuses the non-ascending snapshot.
+  std::vector<std::string> badCloudDocs = cloud.docs;
+  badCloudDocs.push_back(R"({"_ts":1000,"name":"a-new"})");
+  SPIFFS.reset();
+  mqtt.reset();
+  mqtt.setBufferSize(4096);
+  ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+  config.forceRestore = true;
+  ASSERT_TRUE(enableSync());
+  ASSERT_TRUE(db.createTimedList("data"));
+  ASSERT_TRUE(add("data", R"({"_ts":500,"name":"keep"})"));
+  ASSERT_TRUE(db.enableListSync("data"));
+  clearPublished();
+
+  ASSERT_EQ(connectAndSync(), 1);
+  ASSERT_TRUE(cloudSends(statusJson("data", cloud.inst, cloud.seq + 1)));
+  ASSERT_EQ(state("data"), "restoring");
+  EXPECT_FALSE(cloudSends(typedSnapshotJson("data", cloud.inst, cloud.seq + 1, badCloudDocs, Form::Timestamp)));
+  EXPECT_EQ(state("data"), "unknown");
+  EXPECT_EQ(findNames("data", "{}"), (Names{"keep"}));
+}
+
 TEST_F(CloudListTypesTest, RestoreBeyondMaxRecordsIsRefusedForEveryForm) {
   for (Form form : {Form::Json, Form::Compact, Form::Timestamp}) {
     SCOPED_TRACE(formName(form));
