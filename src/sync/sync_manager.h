@@ -62,7 +62,17 @@
 //   {"type":"restore","list":"cfg","inst":"a1","seq":13,"mid":104}
 //       asks the cloud to send its copy as "snapshot" chunks
 //
+//   {"type":"queryLists","mid":105}
+//       which lists does the cloud hold? Sent by the first syncCloud() after
+//       a boot (and by the next one if a list could not be restored); sent
+//       again up to __QUARKDB_SYNC_QUERY_BACKOFF_MAX__ times without an answer
+//
 // Cloud -> device (subscribeTopic)
+//   {"type":"cloudLists","mid":105,"i":0,"last":true,"lists":[{"list":"cfg","inst":"a1","seq":12,"listType":"jsonl"}]}
+//       answer to "queryLists", in chunks of at most maxInboundBytes, each
+//       with the "mid" of the question. A list the device also has, or has
+//       deleted, is settled by its own "query"; one whose sync was switched
+//       off here is left alone; any other is only in the cloud and restored
 //   {"type":"status","list":"cfg","inst":"a1","seq":10,"mid":101}
 //       answer to the query with that "mid" (authoritative), inst "" means
 //       no copy. Only acted on while the device is waiting for exactly that
@@ -72,14 +82,16 @@
 //       list name:
 //         current id          -> push the missing ops, or a snapshot when
 //                                they rolled over; if the local file was
-//                                lost and created again, pull the cloud
-//                                copy (QUARK_RESTORE_ON_MISMATCH or FORCE)
+//                                lost and created again, restoreOnMismatch
+//                                decides (see unknown id)
 //         id in the history   -> the device deleted it on purpose: never
 //                                restore, push a snapshot ("drop" if the
 //                                list no longer exists)
 //         unknown id          -> another list of that name, a wiped flash:
-//                                pull only with QUARK_RESTORE_FORCE,
-//                                otherwise push a snapshot
+//                                pull it with restoreOnMismatch (the
+//                                default), otherwise push a snapshot
+//       A list whose file is gone (and was not created again) is pulled in
+//       both cases: there is nothing local to lose
 //       Local changes made while a restore is pending are replayed on the
 //       restored copy and published as ops of the adopted instance
 //         no copy             -> push a snapshot
@@ -100,7 +112,9 @@
 //       match what was staged; otherwise the restore is discarded
 //   {"type":"getReport"}
 //       asks the device to immediately publish a chunked "dbStatus" report
-//       with storage, syncConfig, coreConfig and listConfig (without data)
+//       with storage, syncConfig, coreConfig and listConfig (without data).
+//       No report is sent while "queryLists" is open or a list only the cloud
+//       has is being restored, see reportHeld(); it follows right after
 //   {"type":"pushImport",...} / {"type":"pushExport",...}
 //       cloud import/export task over HTTP(S), answered with "task"
 //       messages (stages init, progress, done or error); see cloud_task.h
@@ -139,6 +153,15 @@ class DBSyncManager : public DBWriteListener {
     int maxRecordSize;
     int maxListCount;
     unsigned long lastReportAt;
+    // "queryLists": the answer awaited, its next chunk and the retries
+    uint8_t listsState;
+    unsigned long listsMid;
+    unsigned long listsAskedAt;
+    long listsChunk;
+    uint8_t listsRetries;
+    bool reportDeferred;   // a "getReport" waits until reportHeld() ends
+    bool reportHeld();
+    bool processMessage(const char* topic, const String& payload);
     unsigned long newMid();
     bool transportConnected();
     bool online();
@@ -157,11 +180,16 @@ class DBSyncManager : public DBWriteListener {
     bool answersOpenQuery(SyncListState* state, unsigned long mid);
     unsigned long queryRetryWait(SyncListState* state);
     void retryQueries();
-    bool sendRestore(SyncListState* state);
+    // inst, timestamp: of the cloud's copy, for a list only the cloud has
+    bool sendRestore(SyncListState* state, const String& inst = "", bool timestamp = false);
+    bool sendQueryLists();
+    bool handleCloudLists(JsonObject msg);
+    void restoreCloudOnly(JsonObject entry);
+    bool listMissing(const String& listName);
     bool sendDrop(SyncListState* state, const String& inst);
     int pushPending(SyncListState* state);
     int pushSnapshot(SyncListState* state);
-    bool restoreAllowed(SyncListState* state, bool sameInstance);
+    bool restoreAllowed(SyncListState* state);
     bool autoRestore(SyncListState* state, const char* reason, long cloudSeq);
     int replayLocalChanges(const String& listName, const String& replayFile, long fromSeq);
     bool handleStatus(SyncListState* state, JsonObject msg);

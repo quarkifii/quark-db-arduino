@@ -15,7 +15,8 @@
 //    cloud's side.
 //
 // Every test uses list names of its own and drops them from the cloud when
-// it ends; no other list on the topics is touched.
+// it ends; no other list on the topics is touched. The device is only told
+// about the test's own lists in "cloudLists": it would restore all others.
 #ifndef QUARKDB_LIVE_CLOUD_HELPERS_H
 #define QUARKDB_LIVE_CLOUD_HELPERS_H
 
@@ -143,6 +144,8 @@ class LiveCloudTest : public QuarkDBTest {
   void quiet() { pump(LiveCloudSettings::get().quietMs); }
   bool waitFor(const std::function<bool()>& condition);
   bool waitForState(const String& list, const std::string& wanted);
+  // The whole answer to "queryLists" arrived
+  bool waitForCloudLists();
 
   // ---- messages ----
   std::vector<JsonDocument> sent(const std::string& type, const String& list);

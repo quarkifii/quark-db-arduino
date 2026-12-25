@@ -41,7 +41,7 @@ TEST_P(LiveCloudDelete, OfflineDeleteIsDroppedOnReconnect) {
 }
 
 TEST_P(LiveCloudDelete, ListCreatedAgainIsNotOverwrittenByTheDeletedOne) {
-  config.forceRestore = true;
+  config.restoreOnMismatch = true;
   ASSERT_TRUE(enableSync());
   String list = newList();
   createSynced(list, GetParam());
@@ -59,6 +59,29 @@ TEST_P(LiveCloudDelete, ListCreatedAgainIsNotOverwrittenByTheDeletedOne) {
   EXPECT_EQ(sentCount("restore", list), 0u);
   EXPECT_EQ(findNames(list, "{}"), (Names{"fresh"}));
   expectCloudMatches(list);
+}
+
+// The answers to "query" and "queryLists" both name the deleted list
+TEST_P(LiveCloudDelete, DeletedListIsNotOfferedBackAfterAReboot) {
+  String list = newList(), kept = newList();
+  createSynced(list, GetParam());
+  createSynced(kept, GetParam());
+  addThree(list);
+  addThree(kept);
+  sync({list, kept});
+  expectCloudMatches(list);
+  expectCloudMatches(kept);
+  goOffline();
+  ASSERT_TRUE(db.deleteList(list));
+  reboot();
+  clearMessages();
+  ASSERT_EQ(goOnline(), 2);
+  ASSERT_TRUE(waitForCloudLists());
+  quiet();
+  EXPECT_EQ(sentCount("restore", ""), 0u);
+  EXPECT_LT(db.getRecordCount(list), 0);
+  expectCloudHasNoCopy(list);
+  expectCloudMatches(kept);
 }
 
 TEST_P(LiveCloudDelete, LostDropIsRepeatedOnTheNextSync) {
@@ -100,7 +123,7 @@ TEST_P(LiveCloudLifecycle, FromFirstBootToDeletion) {
   goOffline();
   SPIFFS.reset();
   reboot();
-  createSynced(list, GetParam(), QUARK_RESTORE_FORCE);
+  createSynced(list, GetParam());
   sync(list);
   EXPECT_EQ(deviceDocs(list), before);
   ASSERT_EQ(update(list, R"({"name":"e"})", R"({"name":"e1"})"), 1);

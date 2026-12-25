@@ -40,6 +40,11 @@
 //      idx      every record id ("_idx", see writer/row_ids.h) below it may
 //               have been given out. Written ahead in steps of
 //               __QUARKDB_SYNC_ROW_ID_STEP__, so no id is ever used twice
+//    Replaced through "<list>.syn", so a power loss leaves the old or the new
+//    metadata, see recoverMeta()
+//  - "<list>.off"   instead of the two others: sync was switched off with
+//    disableListSync(). Stays when the list is deleted, so that its cloud
+//    copy is left alone; removed when sync is enabled again
 //  - "<list>.oplog" one JSON line per change, oldest first:
 //      {"seq":5,"op":"add","doc":{...,"_idx":9}}
 //      {"seq":6,"op":"update","sel":{"_idx":{"$in":[4,7]}},"doc":{...},"n":2,"q":{...}}
@@ -64,6 +69,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <FS.h>
+#include <vector>
 #if defined (ESP32)
 #include <SPIFFS.h>
 #endif
@@ -93,6 +99,8 @@ struct SyncListState {
   bool lost;
   long rowIdLimit;   // "idx", 0 if not written yet
   // runtime only
+  bool cloudOnly;    // a list only the cloud has, being restored; no metadata on flash until the
+                     // whole copy arrived. "inst" is "" meanwhile
   long nextRowId;    // next free record id, 0 = not known: found by reading the list
   uint8_t format;    // QUARKDB_SYNC_FORMAT_* the list had when it was last seen on flash, so a
                      // restore keeps it when the file is gone (see DBOplog::rememberFormat)
@@ -138,6 +146,9 @@ class DBOplog {
     SyncListState* find(const String& listName);
     SyncListState* allocate(const String& listName);
     bool load(SyncListState* state);
+    bool recovered;    // recoverMeta() ran since boot
+    void recoverMeta();
+    void listFiles(const String& suffix, std::vector<String>* listNames);
     bool rollover(const String& listName, size_t keepBytes);
     long lastSeqInLog(const String& listName);
   public:
@@ -156,6 +167,13 @@ class DBOplog {
     bool enable(const String& listName, QuarkRestoreMode restore);
     // Remove metadata and oplog
     bool disable(const String& listName);
+    // Switched off by the sketch (see "<list>.off")
+    bool markOff(const String& listName);
+    bool isOff(const String& listName);
+    // State for a list only the cloud has, NULL if there is no room for it
+    SyncListState* addCloudOnly(const String& listName);
+    // Drop the state of a cloud only list that is not restored (yet)
+    void forgetCloudOnly(SyncListState* state);
     // Turn the metadata into a tombstone after the list was deleted; the
     // instance id joins the history
     bool markDropped(const String& listName);

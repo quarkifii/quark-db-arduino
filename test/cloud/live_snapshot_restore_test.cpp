@@ -128,7 +128,7 @@ TEST_P(LiveCloudRestore, WipedDeviceGetsItsListBack) {
   goOffline();
   SPIFFS.reset();
   reboot();
-  createSynced(list, GetParam(), QUARK_RESTORE_FORCE);
+  createSynced(list, GetParam());
   ASSERT_NE(inst(list), oldInst);
   clearMessages();
   sync(list);
@@ -144,6 +144,41 @@ TEST_P(LiveCloudRestore, WipedDeviceGetsItsListBack) {
   expectCloudMatches(list);
 }
 
+// "queryLists" / "cloudLists": a wiped device whose sketch creates nothing
+TEST_P(LiveCloudRestore, WipedDeviceGetsEveryListWithoutCreatingIt) {
+  String list = newList(), other = newList();
+  createSynced(list, GetParam());
+  createSynced(other, Form::Json);
+  addThree(list);
+  addMany(other, 5);
+  sync({list, other});
+  expectCloudMatches(list);
+  expectCloudMatches(other);
+  ASSERT_TRUE(waitForCloudLists());  // no report before
+  advanceMillis(31000);
+  ASSERT_TRUE(db.reportStatus());  // tells the cloud the types
+  quiet();
+  const Strings rows = deviceRows(list), otherRows = deviceRows(other);
+  const std::string id = inst(list);
+  goOffline();
+  SPIFFS.reset();
+  reboot();
+  clearMessages();
+  ASSERT_EQ(goOnline(), 0);
+  ASSERT_TRUE(waitForCloudLists());
+  for (auto& name : {list, other}) {
+    ASSERT_TRUE(waitFor([&] { return db.isListSyncEnabled(name); })) << name.c_str() << " was not restored";
+  }
+  EXPECT_EQ(deviceRows(list), rows);
+  EXPECT_EQ(deviceRows(other), otherRows);
+  EXPECT_EQ(inst(list), id);
+  EXPECT_EQ(db.isTimestampList(list), GetParam() == Form::Timestamp);
+  EXPECT_EQ(db.isCachedListEnabled(list), GetParam() == Form::Cached);
+  EXPECT_EQ(SPIFFS.readRaw(listPath(list.str())).compare(0, 6, compactHeader()) == 0, GetParam() == Form::Compact);
+  ASSERT_TRUE(add(list, R"({"_ts":9000,"name":"next"})"));
+  expectCloudMatches(list);
+}
+
 // The cloud returns the type dbStatus reported as "listType": a wiped device that created
 // a plain list gets the list back as the type that was backed up
 TEST_P(LiveCloudRestore, ListComesBackAsTheTypeThatWasBackedUp) {
@@ -152,6 +187,7 @@ TEST_P(LiveCloudRestore, ListComesBackAsTheTypeThatWasBackedUp) {
   addThree(list);
   sync(list);
   expectCloudMatches(list);
+  ASSERT_TRUE(waitForCloudLists());  // no report before
   advanceMillis(31000);
   ASSERT_TRUE(db.reportStatus());
   const std::string type = sent("dbStatus", "").at(0)["listConfig"][0]["type"].as<std::string>();
@@ -159,7 +195,7 @@ TEST_P(LiveCloudRestore, ListComesBackAsTheTypeThatWasBackedUp) {
   goOffline();
   SPIFFS.reset();
   reboot();
-  createSynced(list, Form::Json, QUARK_RESTORE_FORCE);
+  createSynced(list, Form::Json);
   clearMessages();
   sync(list);
   auto chunks = received("snapshot", list);
@@ -238,8 +274,7 @@ TEST_P(LiveCloudRestore, WithoutPermissionTheDeviceWins) {
   goOffline();
   SPIFFS.reset();
   reboot();
-  // the cloud's copy is another instance: not enough for ON_MISMATCH
-  createSynced(list, GetParam(), QUARK_RESTORE_ON_MISMATCH);
+  createSynced(list, GetParam(), QUARK_RESTORE_NEVER);
   ASSERT_TRUE(add(list, R"({"_ts":7000,"name":"new"})"));
   clearMessages();
   sync(list);

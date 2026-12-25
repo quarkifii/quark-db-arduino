@@ -49,19 +49,18 @@
 // Periodic interval for QuarkDB::reportStatus() status reports to the cloud
 #define __QUARKDB_STATUS_REPORT_INTERVAL_MS__  30000UL
 
-// Whether a list may be rewritten from the cloud copy automatically, when
-// the answer to a query shows the cloud copy is the better one. Every list
-// has an instance id ("inst"); the cloud copy only replaces the local list
-// when it belongs to that same instance, unless QUARK_RESTORE_FORCE is set.
-// An instance this device deleted on purpose is never restored.
+// Who wins when the cloud holds a list under the same name that is not simply
+// an older state of the local one. Every list has an instance id ("inst"):
+// a mismatch is a cloud copy with another "inst" (e.g. the flash was wiped
+// and the sketch created the list again), or a local list whose file was lost
+// and created again. Independent of this setting, an instance this device
+// deleted on purpose is never restored, and a list that is only in the cloud
+// is always restored: there is nothing local to lose.
 // restoreFromCloud() is explicit and always honoured.
 enum QuarkRestoreMode : int8_t {
-  QUARK_RESTORE_INHERIT = -1,      // per list default: use QuarkSyncConfig::forceRestore / restoreOnMismatch
-  QUARK_RESTORE_NEVER = 0,         // device is master: push a snapshot to the cloud
-  QUARK_RESTORE_ON_MISMATCH = 1,   // restore when the cloud holds this list's own instance and the
-                                   // local file was lost; any other instance gets a snapshot
-  QUARK_RESTORE_FORCE = 2          // also restore when the cloud holds an instance this device has
-                                   // no record of (e.g. the flash was wiped)
+  QUARK_RESTORE_INHERIT = -1,      // per list default: use QuarkSyncConfig::restoreOnMismatch
+  QUARK_RESTORE_NEVER = 0,         // the local list wins: push a snapshot over the cloud copy
+  QUARK_RESTORE_ON_MISMATCH = 1    // the cloud copy wins: restore it over the local list
 };
 
 // Global sync configuration passed to QuarkDB::enableSync()
@@ -70,8 +69,10 @@ struct QuarkSyncConfig {
   String subscribeTopic;   // cloud -> device (status, acks, snapshots); may use MQTT wildcards
   size_t maxOplogBytes = __QUARKDB_DEFAULT_MAX_OPLOG_BYTES__;
   size_t maxPayloadBytes = __QUARKDB_DEFAULT_MAX_PAYLOAD_BYTES__;
-  bool restoreOnMismatch = false;  // default for lists using QUARK_RESTORE_INHERIT (QUARK_RESTORE_ON_MISMATCH)
-  bool forceRestore = false;       // default for lists using QUARK_RESTORE_INHERIT (QUARK_RESTORE_FORCE, wins)
+  // On a mismatch (see QuarkRestoreMode) true restores the cloud copy, false
+  // overwrites it with the local list. Default of every list that does not
+  // set its own QuarkListSyncOptions::restore
+  bool restoreOnMismatch = true;
   // How long a list waits for the cloud "status" after a query before it
   // queries again (0 = wait until the next syncCloud()). The query is sent
   // again by reportStatus() (call it in loop()) or by the next change; each

@@ -50,6 +50,7 @@ DBOplog::~DBOplog() {
 }
 
 void DBOplog::reset() {
+  recovered = false;
   for (int i = 0; i < __QUARKDB_MAX_SYNC_LISTS__; i++) {
     lists[i].used = false;
   }
@@ -104,6 +105,7 @@ SyncListState* DBOplog::allocate(const String& listName) {
       s->seq = 0;
       s->restore = QUARK_RESTORE_INHERIT;
       s->lost = false;
+      s->cloudOnly = false;
       s->rowIdLimit = 0;
       s->nextRowId = 0;
       s->restoreMaxRowId = 0;
@@ -176,6 +178,9 @@ bool DBOplog::load(SyncListState* state) {
   state->history = String(doc["hist"] | "");
   state->seq = doc["seq"] | 0L;
   state->restore = (int8_t)(doc["restore"] | (int)QUARK_RESTORE_INHERIT);
+  if (state->restore > QUARK_RESTORE_ON_MISMATCH) {
+    state->restore = QUARK_RESTORE_ON_MISMATCH;  // was QUARK_RESTORE_FORCE in earlier versions
+  }
   state->lost = (doc["lost"] | 0) != 0;
   state->rowIdLimit = doc["idx"] | 0L;
   if (state->rowIdLimit < 0) {
@@ -227,20 +232,32 @@ bool DBOplog::save(SyncListState* state) {
     json += ",\"idx\":" + String(state->rowIdLimit);
   }
   json += "}";
-  File file = SPIFFS.open(dbUtils->getSyncMetaFileName(state->name), "w");
-  if (!file) {
+  String metaFile = dbUtils->getSyncMetaFileName(state->name);
+  String newFile = dbUtils->getNewSyncMetaFileName(state->name);
+  File file = SPIFFS.open(newFile, "w");
+  bool ok = false;
+  if (file) {
+    ok = file.print(json) == json.length();
+    file.close();
+  }
+  if (!ok) {
     Serial.println("ERROR: Could not write sync metadata ->" + state->name);
+    if (SPIFFS.exists(newFile)) {
+      SPIFFS.remove(newFile);
+    }
     return false;
   }
-  bool ok = file.print(json) == json.length();
-  file.close();
-  return ok;
+  // From here on the new file counts, see recoverMeta()
+  return (!SPIFFS.exists(metaFile) || SPIFFS.remove(metaFile)) && SPIFFS.rename(newFile, metaFile);
 }
 
 SyncListState* DBOplog::get(const String& listName) {
   SyncListState* s = find(listName);
   if (s != NULL) {
     return s;
+  }
+  if (!recovered) {
+    recoverMeta();
   }
   if (!SPIFFS.exists(dbUtils->getSyncMetaFileName(listName))) {
     return NULL;
@@ -281,13 +298,49 @@ bool DBOplog::enable(const String& listName, QuarkRestoreMode restore) {
     forgetSent(s);
     clearLog(listName);
   }
+  s->cloudOnly = false;  // the sketch made a list of its own meanwhile
   s->restore = (int8_t)restore;
   rememberFormat(s);
   if (!save(s)) {
     s->used = false;
     return false;
   }
+  String offFile = dbUtils->getSyncOffFileName(listName);
+  if (SPIFFS.exists(offFile)) {
+    SPIFFS.remove(offFile);
+  }
   return true;
+}
+
+bool DBOplog::markOff(const String& listName) {
+  File file = SPIFFS.open(dbUtils->getSyncOffFileName(listName), "w");
+  if (!file) {
+    Serial.println("ERROR: Could not write sync off marker ->" + listName);
+    return false;
+  }
+  bool ok = file.print("1") == 1;
+  file.close();
+  return ok;
+}
+
+bool DBOplog::isOff(const String& listName) {
+  return SPIFFS.exists(dbUtils->getSyncOffFileName(listName));
+}
+
+SyncListState* DBOplog::addCloudOnly(const String& listName) {
+  SyncListState* s = allocate(listName);
+  if (s != NULL) {
+    s->cloudOnly = true;
+  }
+  return s;
+}
+
+void DBOplog::forgetCloudOnly(SyncListState* s) {
+  String restoreFile = dbUtils->getRestoreFileName(s->name);
+  if (SPIFFS.exists(restoreFile)) {
+    SPIFFS.remove(restoreFile);
+  }
+  s->used = false;
 }
 
 bool DBOplog::disable(const String& listName) {
@@ -602,16 +655,15 @@ void DBOplog::raiseRowIds(SyncListState* s, long highest) {
   }
 }
 
-// Every "<list>.sync" file on flash becomes a cached state
-int DBOplog::loadAll() {
+// Names of the lists that have a file with this suffix
+void DBOplog::listFiles(const String& suffix, std::vector<String>* listNames) {
   String prefix = "/__quarkdb__/";
-  String suffix = ".sync";
   #if defined (ESP8266)
     Dir dir = SPIFFS.openDir("/");
     while (dir.next()) {
       String path = dir.fileName();
       if (path.startsWith(prefix) && path.endsWith(suffix)) {
-        get(path.substring(prefix.length(), path.length() - suffix.length()));
+        listNames->push_back(path.substring(prefix.length(), path.length() - suffix.length()));
       }
     }
   #elif defined(ESP32)
@@ -622,12 +674,51 @@ int DBOplog::loadAll() {
         String path = String(file.path());
         file.close();
         if (path.startsWith(prefix) && path.endsWith(suffix)) {
-          get(path.substring(prefix.length(), path.length() - suffix.length()));
+          listNames->push_back(path.substring(prefix.length(), path.length() - suffix.length()));
         }
         file = root.openNextFile();
       }
       root.close();
     }
   #endif
+}
+
+// Finishes metadata writes a power loss interrupted. The old file is only
+// removed once the new one is complete, so a readable new one is the one to
+// keep; a torn one is dropped and the old metadata still stands.
+void DBOplog::recoverMeta() {
+  recovered = true;
+  std::vector<String> names;
+  listFiles(".syn", &names);
+  for (size_t i = 0; i < names.size(); i++) {
+    String newFile = dbUtils->getNewSyncMetaFileName(names[i]);
+    String metaFile = dbUtils->getSyncMetaFileName(names[i]);
+    JsonDocument doc;
+    File file = SPIFFS.open(newFile, "r");
+    if (!file) {
+      continue;
+    }
+    String content = readWholeFile(file);
+    file.close();
+    if (deserializeJson(doc, content)) {
+      SPIFFS.remove(newFile);
+      continue;
+    }
+    if (!SPIFFS.exists(metaFile) || SPIFFS.remove(metaFile)) {
+      SPIFFS.rename(newFile, metaFile);
+    }
+  }
+}
+
+// Every "<list>.sync" file on flash becomes a cached state
+int DBOplog::loadAll() {
+  if (!recovered) {
+    recoverMeta();
+  }
+  std::vector<String> names;
+  listFiles(".sync", &names);
+  for (size_t i = 0; i < names.size(); i++) {
+    get(names[i]);
+  }
   return size();
 }

@@ -75,7 +75,9 @@ void setup() {
   syncConfig.subscribeTopic = String("devices/") + DEVICE_ID + "/quarkdb/in";  // cloud -> device
   syncConfig.maxOplogBytes = 4096;           // offline changes kept per list
   syncConfig.maxPayloadBytes = 1024;         // largest MQTT payload; snapshots are chunked to it
-  syncConfig.restoreOnMismatch = false;      // device is master by default
+  // The cloud copy wins when it is not this device's own state, e.g. after
+  // the flash was wiped and setup() created the list again (the default)
+  syncConfig.restoreOnMismatch = true;
 
   // PubSubClient's default buffer is 256 bytes: make room for the payload,
   // the topic and the MQTT header
@@ -84,13 +86,9 @@ void setup() {
   mqtt.setCallback(onMqttMessage);
 
   quarkDB.enableSync(&transport, syncConfig);
-  // This list is rebuilt from the cloud copy if its file was lost (the cloud
-  // holds this list's own instance). A cloud copy of another instance, e.g.
-  // after the flash was wiped, is only restored with QUARK_RESTORE_FORCE;
-  // instances deleted on purpose are never restored
-  QuarkListSyncOptions options;
-  options.restore = QUARK_RESTORE_ON_MISMATCH;
-  quarkDB.enableListSync("config", options);
+  // Lists only the cloud has are restored by the first syncCloud() after a
+  // boot; lists deleted with deleteList() are not
+  quarkDB.enableListSync("config");
 
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 }

@@ -13,6 +13,10 @@
 #   upstream topic     device -> cloud (QuarkSyncConfig::publishTopic)
 #   downstream topic   cloud -> device (QuarkSyncConfig::subscribeTopic)
 #
+# Every test drops its lists from the cloud when it ends. Lists of a run that
+# was stopped are dropped when the next run on the same topics starts (their
+# names are kept in the build volume); no other list is ever dropped.
+#
 # Use the topics of a device reserved for testing. Pass "" as username for an
 # anonymous broker. Exits 0 if everything passed, 1 if a test failed, 2 if
 # the server could not be used at all.

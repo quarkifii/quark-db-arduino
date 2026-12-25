@@ -130,7 +130,7 @@ class MockFS {
   bool exists(const String& path) const { return exists(path.c_str()); }
 
   bool remove(const char* path) {
-    if (poweredOff_) return false;
+    if (poweredOff_ || !step()) return false;
     if (removePowerLoss_ != RemovePowerLoss::None && files_.count(path)) {
       // Power is cut while the file is being removed. With Partial, some of
       // its pages are already gone but the file still exists.
@@ -150,6 +150,7 @@ class MockFS {
   // SPIFFS semantics: fails if `from` is missing or `to` already exists.
   bool rename(const char* from, const char* to) {
     if (poweredOff_ || failRename_ || !files_.count(from) || files_.count(to) || strlen(to) > kMaxPathLen) return false;
+    if (!step()) return false;
     files_[to] = files_[from];
     files_.erase(from);
     return true;
@@ -161,6 +162,7 @@ class MockFS {
     std::string p(path), m(mode);
     if (poweredOff_ || failModes_.count(m)) return f;
     if (p.size() > kMaxPathLen && m != "r") return f;  // name too long to create
+    if (m != "r" && !step()) return f;
     if (isDirectoryPath(p) && m == "r") {
       f.open_ = true;
       f.isDir_ = true;
@@ -220,6 +222,7 @@ class MockFS {
     powerLossModes_.clear();
     removePowerLoss_ = RemovePowerLoss::None;
     poweredOff_ = false;
+    changesLeft_ = kUnlimited;
     beginResult_ = true;
     mounted_ = false;
     beginCalls_ = 0;
@@ -236,6 +239,7 @@ class MockFS {
   void failRename(bool fail = true) { failRename_ = fail; }
   // Called by File::write; false when the write budget is used up.
   bool consumeWriteBudget() {
+    if (!step()) return false;
     if (writeBudget_ == kUnlimited) return true;
     if (writeBudget_ == 0) return false;
     writeBudget_--;
@@ -251,12 +255,16 @@ class MockFS {
   void powerLossOnRemove(bool partial) {
     removePowerLoss_ = partial ? RemovePowerLoss::Partial : RemovePowerLoss::Before;
   }
+  // Simulate a power cut after this many more changes: every byte written,
+  // file opened for writing, rename and remove is one.
+  void powerLossAfter(size_t changes) { changesLeft_ = changes; }
   bool poweredOff() const { return poweredOff_; }
   // "Reboot": flash keeps whatever was persisted before the power cut.
   void powerOn() {
     powerLossModes_.clear();
     removePowerLoss_ = RemovePowerLoss::None;
     poweredOff_ = false;
+    changesLeft_ = kUnlimited;
   }
   void setBeginResult(bool ok) { beginResult_ = ok; }
   int beginCalls() const { return beginCalls_; }
@@ -286,6 +294,15 @@ class MockFS {
   void countRead(const std::string& path) { bytesRead_[path]++; }
 
  private:
+  bool step() {
+    if (changesLeft_ == kUnlimited) return true;
+    if (changesLeft_ == 0) {
+      poweredOff_ = true;
+      return false;
+    }
+    changesLeft_--;
+    return true;
+  }
   bool isDirectoryPath(const std::string& p) const {
     if (p == "/") return true;
     std::string prefix = p.back() == '/' ? p : p + "/";
@@ -315,6 +332,7 @@ class MockFS {
   bool infoResult_ = true;
   static constexpr size_t kUnlimited = static_cast<size_t>(-1);
   size_t writeBudget_ = kUnlimited;
+  size_t changesLeft_ = kUnlimited;
   bool failRename_ = false;
 };
 

@@ -66,7 +66,7 @@ class CloudListTypesTest : public CloudSyncTest {
     }
     // syncCloud() queries every synced list: the ones already in sync are
     // answered with what they have, the new one with "nothing" (snapshot)
-    ASSERT_EQ(db.syncCloud(), static_cast<int>(onlineLists.size() + 1));
+    ASSERT_EQ(syncCloud(), static_cast<int>(onlineLists.size() + 1));
     for (auto& other : onlineLists) {
       ASSERT_TRUE(cloudSends(statusJson(other.c_str(), inst(other), seq(other))));
     }
@@ -240,7 +240,7 @@ TEST_F(CloudListTypesTest, OnlyTimestampListMessagesCarryTheTsFlag) {
   addThree("ts");
   addThree("plain");
   addThree("packed");
-  ASSERT_GT(db.syncCloud(), 0);  // queries too
+  ASSERT_GT(syncCloud(), 0);  // queries too
   int checked = 0;
   for (size_t i = 0; i < publishedCount(); i++) {
     JsonDocument m = message(i);
@@ -369,16 +369,16 @@ TEST_P(CloudListTypesRoundTrip, WipedListIsRestoredInItsOwnForm) {
   const std::string fileBefore = SPIFFS.readRaw(listPath("data"));
 
   // Flash wiped: the sketch creates the list again and syncs it. The new
-  // list has a new instance id, so only a forced restore pulls the backup
+  // list has a new instance id: a mismatch, which pulls the backup
   SPIFFS.reset();
   ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
-  config.forceRestore = true;
+  config.restoreOnMismatch = true;
   ASSERT_TRUE(enableSync());
   createList("data", form);
   ASSERT_TRUE(db.enableListSync("data"));
   ASSERT_NE(inst("data"), cloudInst);
   clearPublished();
-  ASSERT_EQ(db.syncCloud(), 1);
+  ASSERT_EQ(syncCloud(), 1);
   ASSERT_TRUE(cloudSends(statusJson("data", cloudInst, cloudSeqValue)));
   ASSERT_EQ(state("data"), "restoring");
   ASSERT_TRUE(cloudSends(snapshotJson("data", cloudInst, cloudSeqValue, 0, true, array(cloudDocs))));
@@ -439,7 +439,7 @@ TEST_P(CloudListTypesRoundTrip, FormattedAndRebootedWithoutCreateListCannotResto
   ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
   ASSERT_TRUE(enableSync());
 
-  EXPECT_EQ(db.syncCloud(), 0);
+  EXPECT_EQ(syncCloud(), 0);
   EXPECT_FALSE(db.enableListSync("data"));
   EXPECT_FALSE(db.isListSyncEnabled("data"));
   EXPECT_EQ(db.restoreFromCloud("data"), -1);
@@ -722,7 +722,7 @@ TEST_F(CloudListTypesTest, TimestampLostListReplayReplacesExistingTsAndRefusesCl
   mqtt.reset();
   mqtt.setBufferSize(4096);
   ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
-  config.forceRestore = true;
+  config.restoreOnMismatch = true;
   ASSERT_TRUE(enableSync());
   ASSERT_TRUE(db.createTimedList("data"));
   ASSERT_TRUE(add("data", R"({"_ts":500,"name":"keep"})"));
@@ -896,7 +896,7 @@ TEST_P(CloudListTypesSync, OfflineChangesAreReplayedInOrderOnReconnect) {
   writeEverything("data");
   clearPublished();
   ASSERT_TRUE(mqtt.connect("esp-1"));
-  ASSERT_EQ(db.syncCloud(), 1);
+  ASSERT_EQ(syncCloud(), 1);
   ASSERT_TRUE(cloudSends(statusJson("data", inst("data"), 0)));
   auto ops = publishedOps("data");
   ASSERT_EQ(ops.size(), kOps.size());
@@ -917,7 +917,7 @@ TEST_P(CloudListTypesSync, OplogRolloverIsCoveredByACompleteSnapshot) {
   ASSERT_LT(oplogLines("data").size(), 8u) << "the oplog rolled over";
   clearPublished();
   ASSERT_TRUE(mqtt.connect("esp-1"));
-  ASSERT_EQ(db.syncCloud(), 1);
+  ASSERT_EQ(syncCloud(), 1);
   ASSERT_TRUE(cloudSends(statusJson("data", inst("data"), 0)));
   EXPECT_TRUE(publishedOps("data").empty());
   auto docs = snapshotDocs("data");

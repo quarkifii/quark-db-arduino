@@ -72,6 +72,11 @@ static void readStorageStats(size_t& usedSpiffs, size_t& availableSpiffs, size_t
   #endif
 }
 
+// State of the "queryLists" question
+#define QUARKDB_LISTS_NEEDED 0   // not asked since boot, or to be asked again
+#define QUARKDB_LISTS_WAITING 1
+#define QUARKDB_LISTS_KNOWN 2
+
 DBSyncManager::DBSyncManager() {
   oplog = NULL;
   readProcessor = NULL;
@@ -81,6 +86,12 @@ DBSyncManager::DBSyncManager() {
   transport = NULL;
   enabled = false;
   nextMid = 0;
+  listsState = QUARKDB_LISTS_NEEDED;
+  listsMid = 0;
+  listsAskedAt = 0;
+  listsChunk = 0;
+  listsRetries = 0;
+  reportDeferred = false;
   maxRecords = __QUARKDB_MAX_RECORDS__;
   maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
   maxListCount = __QUARKDB_MAX_LIST_COUNT__;
@@ -110,6 +121,7 @@ void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor, DBCache
   this->readProcessor = readProcessor;
   this->cacheManager = cacheManager;
   this->writeProcessor = writeProcessor;
+  this->listsState = QUARKDB_LISTS_NEEDED;
   this->lastReportAt = millis();
   cloudTask.init(this, readProcessor, writeProcessor);
 }
@@ -132,6 +144,9 @@ bool DBSyncManager::enableSync(QuarkTransport* transport, const QuarkSyncConfig&
   if (config.maxPayloadBytes < 64 || config.maxOplogBytes < 64 || config.maxInboundBytes < 64 || config.taskChunkBytes < 64) {
     Serial.println("ERROR: Sync byte limits too small");
     return false;
+  }
+  if (config.publishTopic != this->config.publishTopic || config.subscribeTopic != this->config.subscribeTopic) {
+    listsState = QUARKDB_LISTS_NEEDED;  // another cloud account
   }
   this->transport = transport;
   this->config = config;
@@ -213,20 +228,16 @@ uint8_t DBSyncManager::listFormat(const String& listName) {
   return dbUtils->isCompactList(listName) ? QUARKDB_SYNC_FORMAT_COMPACT : QUARKDB_SYNC_FORMAT_JSON;
 }
 
-// Whether the cloud copy may replace the local list without being asked.
-// sameInstance: the cloud holds this list's own instance (the local file
-// was lost); otherwise an instance this device has no record of, which is
-// only restored with QUARK_RESTORE_FORCE.
-bool DBSyncManager::restoreAllowed(SyncListState* s, bool sameInstance) {
-  int8_t mode = s->restore;
-  if (mode == QUARK_RESTORE_INHERIT) {
-    mode = config.forceRestore ? QUARK_RESTORE_FORCE
-                               : (config.restoreOnMismatch ? QUARK_RESTORE_ON_MISMATCH : QUARK_RESTORE_NEVER);
-  }
-  if (mode == QUARK_RESTORE_FORCE) {
-    return true;
-  }
-  return sameInstance && mode == QUARK_RESTORE_ON_MISMATCH;
+// Whether the cloud copy replaces the local list on a mismatch
+bool DBSyncManager::restoreAllowed(SyncListState* s) {
+  return s->restore == QUARK_RESTORE_INHERIT ? config.restoreOnMismatch : s->restore != QUARK_RESTORE_NEVER;
+}
+
+// The list has no file on flash (it was not deleted through the API if its
+// metadata still has an instance)
+bool DBSyncManager::listMissing(const String& listName) {
+  dbUtils->recoverList(listName);
+  return !SPIFFS.exists(dbUtils->getListFileName(listName));
 }
 
 // Status driven restore. One that failed (timed out, refused snapshot) is
@@ -311,7 +322,12 @@ bool DBSyncManager::disableListSync(String listName) {
   if (!dbUtils->validateListName(listName.c_str())) {
     return false;
   }
-  return oplog->disable(listName);
+  if (oplog->get(listName) == NULL) {
+    return false;
+  }
+  // Written first: a reset in between must not make the cloud copy look like
+  // one this device lost
+  return oplog->markOff(listName) && (oplog->disable(listName) || oplog->get(listName) == NULL);
 }
 
 bool DBSyncManager::isListSyncEnabled(String listName) {
@@ -415,6 +431,12 @@ void DBSyncManager::onListReplaced(const String& listName) {
 // (not deleted through the API): the cloud copy may be the better one
 void DBSyncManager::onListCreated(const String& listName) {
   SyncListState* s = oplog->get(listName);
+  if (s != NULL && s->cloudOnly) {
+    // Now there is a local list of that name: its own sync setting decides
+    Serial.println("Sync: list created locally, pending restore cancelled ->" + listName);
+    oplog->forgetCloudOnly(s);
+    return;
+  }
   if (s == NULL || s->inst.length() == 0) {
     return;
   }
@@ -528,6 +550,13 @@ void DBSyncManager::retryQueries() {
     return;
   }
   unsigned long now = millis();
+  if (listsState == QUARKDB_LISTS_WAITING && listsRetries < __QUARKDB_SYNC_QUERY_BACKOFF_MAX__ &&
+      (now - listsAskedAt) >> listsRetries >= config.queryTimeoutMs) {
+    // Then it waits for the next syncCloud(): this cloud may not know the question
+    Serial.println("Sync: cloud did not list its lists, asking again");
+    listsRetries++;
+    sendQueryLists();
+  }
   for (int i = 0; i < oplog->size(); i++) {
     SyncListState* s = oplog->at(i);
     if (s == NULL) {
@@ -548,7 +577,16 @@ void DBSyncManager::retryQueries() {
   }
 }
 
-bool DBSyncManager::sendRestore(SyncListState* s) {
+// Asks which lists the cloud holds, see handleCloudLists()
+bool DBSyncManager::sendQueryLists() {
+  listsState = QUARKDB_LISTS_WAITING;  // also when not sent: the retry sends it
+  listsMid = newMid();
+  listsAskedAt = millis();
+  listsChunk = 0;
+  return publish("{\"__quarkdb__msg__\":true,\"type\":\"queryLists\",\"mid\":" + String(listsMid) + "}");
+}
+
+bool DBSyncManager::sendRestore(SyncListState* s, const String& inst, bool timestamp) {
   s->state = QUARK_SYNC_RESTORING;
   s->restoreStartedAt = millis();
   s->restoreBytes = 0;
@@ -564,7 +602,11 @@ bool DBSyncManager::sendRestore(SyncListState* s) {
   }
   s->restoreAuto = false;
   unsigned long mid = newMid();
-  String msg = header("restore", s->name, s->inst, mid) + ",\"seq\":" + String(s->seq) + "}";
+  String msg = header("restore", s->name, inst.length() > 0 ? inst : s->inst, mid);
+  if (timestamp) {
+    msg += ",\"ts\":true";  // header() only knows it of a local list
+  }
+  msg += ",\"seq\":" + String(s->seq) + "}";
   if (!publish(msg)) {
     s->state = QUARK_SYNC_UNKNOWN;
     return false;
@@ -745,8 +787,10 @@ int DBSyncManager::pushSnapshot(SyncListState* s) {
 
 // Subscribes and asks the cloud what it holds for every synced list,
 // including tombstones of deleted lists (the answer tells which deleted
-// instance to drop). Returns the number of lists queried, -1 if sync is
-// not enabled or the transport is offline.
+// instance to drop). The first call after a boot also asks which lists the
+// cloud holds, to restore the ones this device does not have. Returns the
+// number of lists queried, -1 if sync is not enabled or the transport is
+// offline.
 int DBSyncManager::syncCloud() {
   if (!online()) {
     return -1;
@@ -754,6 +798,14 @@ int DBSyncManager::syncCloud() {
   if (!transport->subscribe(config.subscribeTopic.c_str())) {
     Serial.println("ERROR: Sync subscribe failed ->" + config.subscribeTopic);
     return -1;
+  }
+  // Restores of cloud only lists the last connection did not finish start over
+  for (int i = oplog->size() - 1; i >= 0; i--) {
+    SyncListState* s = oplog->at(i);
+    if (s != NULL && s->cloudOnly) {
+      oplog->forgetCloudOnly(s);
+      listsState = QUARKDB_LISTS_NEEDED;
+    }
   }
   oplog->loadAll();
   int queried = 0;
@@ -775,6 +827,11 @@ int DBSyncManager::syncCloud() {
     if (sendQuery(s)) {
       queried++;
     }
+  }
+  // After the queries, so what the cloud lists is newer than their answers
+  if (listsState != QUARKDB_LISTS_KNOWN) {
+    listsRetries = 0;
+    sendQueryLists();
   }
   return queried;
 }
@@ -800,7 +857,6 @@ String DBSyncManager::statusMetaJson() {
          ",\"maxOplogBytes\":" + String((unsigned long)config.maxOplogBytes) +
          ",\"maxPayloadBytes\":" + String((unsigned long)config.maxPayloadBytes) +
          ",\"restoreOnMismatch\":" + String(config.restoreOnMismatch ? "true" : "false") +
-         ",\"forceRestore\":" + String(config.forceRestore ? "true" : "false") +
          ",\"queryTimeoutMs\":" + String(config.queryTimeoutMs) +
          ",\"maxInboundBytes\":" + String((unsigned long)config.maxInboundBytes) +
          ",\"maxRestoreBytes\":" + String((unsigned long)config.maxRestoreBytes) +
@@ -855,10 +911,36 @@ String DBSyncManager::listStatusJson(const String& listName) {
          ",\"pending\":" + String(pending) + "}";
 }
 
+// After a boot this device may lack lists the cloud has (flash wiped): a
+// report would describe a state that is about to change. It waits for the
+// answer to "queryLists" and the restores that follow from it, but not for
+// ever: not for a cloud that does not answer, nor for a restore that stalls.
+bool DBSyncManager::reportHeld() {
+  if (!enabled || oplog == NULL) {
+    return false;
+  }
+  if (listsState == QUARKDB_LISTS_WAITING) {
+    bool willRetry = config.queryTimeoutMs > 0 && listsRetries < __QUARKDB_SYNC_QUERY_BACKOFF_MAX__;
+    unsigned long wait = config.queryTimeoutMs > 0 ? config.queryTimeoutMs : __QUARKDB_STATUS_REPORT_INTERVAL_MS__;
+    if (willRetry || millis() - listsAskedAt < wait) {
+      return true;
+    }
+  }
+  unsigned long limit = config.restoreTimeoutMs > 0 ? config.restoreTimeoutMs : 2 * __QUARKDB_STATUS_REPORT_INTERVAL_MS__;
+  for (int i = 0; i < oplog->size(); i++) {
+    SyncListState* s = oplog->at(i);
+    if (s != NULL && s->cloudOnly && s->state == QUARK_SYNC_RESTORING && millis() - s->restoreStartedAt < limit) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool DBSyncManager::sendStatusReport() {
   if (!transportConnected() || config.publishTopic.length() == 0) {
     return false;
   }
+  reportDeferred = false;
   std::vector<String> names;
   if (dbUtils != NULL) {
     dbUtils->listNames(&names);
@@ -916,7 +998,10 @@ bool DBSyncManager::reportStatus() {
   if (!transportConnected() || config.publishTopic.length() == 0) {
     return false;
   }
-  if (millis() - lastReportAt < __QUARKDB_STATUS_REPORT_INTERVAL_MS__) {
+  if (!reportDeferred && millis() - lastReportAt < __QUARKDB_STATUS_REPORT_INTERVAL_MS__) {
+    return false;
+  }
+  if (reportHeld()) {
     return false;
   }
   return sendStatusReport();
@@ -960,6 +1045,14 @@ bool DBSyncManager::isQuarkDBMessage(const char* topic, const String& payload) {
 }
 
 bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
+  bool handled = processMessage(topic, payload);
+  if (reportDeferred && !reportHeld()) {
+    sendStatusReport();  // this message completed what the report waited for
+  }
+  return handled;
+}
+
+bool DBSyncManager::processMessage(const char* topic, const String& payload) {
   if (transport == NULL || topic == NULL || config.subscribeTopic.length() == 0 ||
       !topicMatches(config.subscribeTopic.c_str(), topic)) {
     return false;
@@ -978,6 +1071,10 @@ bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
     return false;
   }
   String type = msg["type"] | "";
+  if (type == "getReport" && reportHeld()) {
+    reportDeferred = true;
+    return true;
+  }
   if (type == "getReport") {
     return sendStatusReport();
   }
@@ -986,6 +1083,9 @@ bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
   }
   if (!enabled) {
     return false;
+  }
+  if (type == "cloudLists") {
+    return handleCloudLists(msg);
   }
   String listName = msg["list"] | "";
   if (listName.length() == 0 || !dbUtils->validateListName(listName.c_str())) {
@@ -1025,6 +1125,69 @@ bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
   return false;
 }
 
+// The lists the cloud holds, answer to "queryLists". A missing chunk leaves
+// the question open, so it is asked again
+bool DBSyncManager::handleCloudLists(JsonObject msg) {
+  if (listsState != QUARKDB_LISTS_WAITING || !msg["mid"].is<unsigned long>() || msg["mid"].as<unsigned long>() != listsMid) {
+    Serial.println("Sync: cloud lists ignored, not the answer to the open question");
+    return false;
+  }
+  if ((msg["i"] | 0L) != listsChunk || !msg["lists"].is<JsonArray>()) {
+    Serial.println("ERROR: Sync cloud lists chunk missing or invalid");
+    return false;
+  }
+  listsChunk++;
+  listsAskedAt = millis();
+  for (JsonVariant entry : msg["lists"].as<JsonArray>()) {
+    restoreCloudOnly(entry.as<JsonObject>());
+  }
+  if (msg["last"] | false) {
+    listsState = QUARKDB_LISTS_KNOWN;
+  }
+  return true;
+}
+
+// Restores a list of the cloud if this device does not have it
+void DBSyncManager::restoreCloudOnly(JsonObject entry) {
+  String listName = entry["list"] | "";
+  String inst = entry["inst"] | "";
+  if (inst.length() == 0 || !dbUtils->validateListName(listName.c_str())) {
+    return;
+  }
+  if (oplog->get(listName) != NULL) {
+    return;  // synced or deleted here: the answer to its own query settles it
+  }
+  if (!listMissing(listName)) {
+    return;  // a local list that is not synced
+  }
+  if (oplog->isOff(listName)) {
+    Serial.println("Sync: sync was switched off here, cloud copy left alone ->" + listName);
+    return;
+  }
+  int count = dbUtils->listCount();
+  for (int i = 0; i < oplog->size(); i++) {
+    if (oplog->at(i)->cloudOnly) {
+      count++;
+    }
+  }
+  if (count >= maxListCount) {
+    Serial.println("ERROR: List limit of " + String(maxListCount) + " reached, not restored from the cloud ->" + listName);
+    return;
+  }
+  SyncListState* s = oplog->addCloudOnly(listName);
+  if (s == NULL) {
+    Serial.println("ERROR: List not restored from the cloud ->" + listName);
+    return;
+  }
+  // A snapshot without "listType" is written in this form
+  String listType = entry["listType"] | "";
+  s->format = listType == "timestamp" ? QUARKDB_SYNC_FORMAT_TIMESTAMP
+                                      : (listType == "compact" ? QUARKDB_SYNC_FORMAT_COMPACT : QUARKDB_SYNC_FORMAT_JSON);
+  s->seq = entry["seq"] | 0L;
+  Serial.println("Sync: list is only in the cloud, restoring ->" + listName);
+  sendRestore(s, inst, listType == "timestamp");
+}
+
 // Authoritative cloud state, answer to a query (state QUERIED)
 bool DBSyncManager::handleStatus(SyncListState* s, JsonObject msg) {
   String cloudInst = msg["inst"] | "";
@@ -1041,6 +1204,9 @@ bool DBSyncManager::handleStatus(SyncListState* s, JsonObject msg) {
     // Cloud has no copy: device is master
     return pushSnapshot(s) >= 0;
   }
+  if (!DBOplog::inHistory(s, cloudInst) && listMissing(s->name)) {
+    return autoRestore(s, "local list is gone", cloudInst == s->inst ? cloudSeq : -1);
+  }
   if (cloudInst != s->inst) {
     if (DBOplog::inHistory(s, cloudInst)) {
       // An instance this device deleted on purpose: replace it, never restore it
@@ -1048,10 +1214,9 @@ bool DBSyncManager::handleStatus(SyncListState* s, JsonObject msg) {
       return pushSnapshot(s) >= 0;
     }
     // Not this list's instance and unknown to this device (flash wiped,
-    // another device's copy, or a new list under the same name): only
-    // restored when forced, otherwise the local list replaces it
-    if (restoreAllowed(s, false)) {
-      return autoRestore(s, "unknown cloud instance, restore forced", -1);
+    // another device's copy, or a new list under the same name)
+    if (restoreAllowed(s)) {
+      return autoRestore(s, "cloud holds another instance", -1);
     }
     Serial.println("Sync: cloud holds another instance (" + cloudInst + "), sending snapshot ->" + s->name);
     return pushSnapshot(s) >= 0;
@@ -1059,7 +1224,7 @@ bool DBSyncManager::handleStatus(SyncListState* s, JsonObject msg) {
   if (s->lost) {
     // Same instance, but the local file was lost and created again: the
     // cloud copy is the complete one
-    if (restoreAllowed(s, true)) {
+    if (restoreAllowed(s)) {
       return autoRestore(s, "local list was lost", cloudSeq);
     }
     return pushSnapshot(s) >= 0;
@@ -1157,6 +1322,11 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
   }
   // Chunks answer one specific restore request
   if (!msg["mid"].is<unsigned long>() || msg["mid"].as<unsigned long>() != s->restoreMid) {
+    return false;
+  }
+  if (s->cloudOnly && !listMissing(s->name)) {
+    Serial.println("Sync: list created locally, restore cancelled ->" + s->name);
+    oplog->forgetCloudOnly(s);
     return false;
   }
   long index = msg["i"] | 0L;
@@ -1288,6 +1458,18 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
   if (cacheManager != NULL) {
     cacheManager->invalidate(s->name);
   }
+  if (s->cloudOnly) {
+    // The metadata goes first: after a reset in between, the list is one
+    // whose file is gone, which is restored again. The other way round it
+    // would be a local list that is not synced
+    s->inst = s->restoreInst;
+    if (!oplog->save(s)) {
+      s->inst = "";
+      abortRestore(s);
+      return false;
+    }
+    s->cloudOnly = false;
+  }
   if (!installRestored(s, restoreFile)) {
     Serial.println("ERROR: Sync could not install snapshot ->" + s->name);
     abortRestore(s);
@@ -1362,6 +1544,17 @@ bool DBSyncManager::installRestored(SyncListState* s, const String& restoreFile)
   bool wasTimestamp = dbUtils->isTimestampList(s->name);
   String markerFile = dbUtils->getTimestampMarkerFileName(s->name);
   String newFile = dbUtils->getNewFileName(s->name);
+  if (toTimestamp && !wasTimestamp && listMissing(s->name)) {
+    // No records the marker could be wrong about: it can go first
+    if (!dbUtils->clearTimestampState(s->name)) {
+      return false;
+    }
+    if (SPIFFS.rename(restoreFile, newFile)) {
+      return dbUtils->installNewFile(s->name);
+    }
+    SPIFFS.remove(markerFile);
+    return false;
+  }
   if (wasTimestamp) {
     // Its cached state describes the old file
     if (toTimestamp ? !dbUtils->clearTimestampState(s->name) : !SPIFFS.remove(markerFile)) {

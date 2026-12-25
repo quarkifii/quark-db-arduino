@@ -181,6 +181,7 @@ read would return `-1`.
 | `unit/cloud_task_test.cpp` | Cloud tasks `pushImport` / `pushExport`: stage sequence (init, progress, done or terminal error), full and subset import/export byte for byte, chunking, retries, dropped connections resumed, servers without Range, size/space/storage limits, archive corruption inside and outside the subset, busy, bad requests, URL prefix and https rules, no HTTP client, timeout, pause while offline, one HTTP request per `processCloudTask()`, credentials never published or logged, and the snapshot of an imported synced list |
 | `unit/cloud_mqtt_mock_test.cpp` | Checks that the PubSubClient mock behaves like the real client where the library depends on it |
 | `unit/cloud_transport_test.cpp` | `QuarkMqttTransport` over the mock, payload limit from the client buffer, MQTT topic filter matching |
+| `unit/cloud_query_lists_test.cpp` | `queryLists` after a boot: lists only the cloud has restored in every form, deleted / switched off / unsynced ones left out, lists created before the answer, limits, chunks, retries, interrupted restores, power loss at every step |
 | `unit/cloud_row_id_test.cpp` | Record ids (`_idx`) for every list form: updates and deletes sent by id only, ids never reused across deletes and reboots, hidden from reads and exports, records without id (older data, imports, old cloud copies) numbered and sent as a snapshot, restores and their replay |
 | `unit/cloud_oplog_test.cpp` | Per list sync enable/disable, oplog entries for every write path (API and CLI), sequence numbers, persistence across reboots and power loss, rollover at `maxOplogBytes`, tombstones of deleted lists |
 | `unit/cloud_sync_test.cpp` | The protocol: `syncCloud()` query, `status` handling (in sync, behind, no copy, ahead, instance mismatch with both restore policies), delta push in order, offline accumulation and flush, failed publish retry, acks, cloud range requests (`request` with `from`/`to`, replayed or answered with a snapshot when the oplog rolled over), waiting for the status answer with re-query after `queryTimeoutMs`, automatic restore of a wiped device on instance mismatch, the history of deleted instances (never restored, bounded, persisted) and the `lost` flag (restored or pushed as snapshot, never deltas), message-id correlation (every publish has a unique `mid`; `status` must echo the open query's, `snapshot` chunks the restore's, `ack` names the op it confirms and acks apply in any order), and the rogue-cloud defences (unsolicited status/snapshots ignored, one answer per query, request throttling, inbound size cap, restore byte cap and timeout, zero publishes for a stream of junk), and the snapshot integrity check (CRC-32 + count on the last chunk, verified against a zlib vector; wrong, missing or miscounted checksums discard the staged copy, outbound snapshots carry them too), chunked snapshots both ways, `restoreFromCloud()`, deleted lists, multiple lists, `getSyncInfo()` and an end-to-end device lifecycle |
@@ -215,8 +216,15 @@ server** instead of a scripted one:
 
 Upstream is device to cloud (`publishTopic`), downstream cloud to device
 (`subscribeTopic`). **Use the topics of a device reserved for testing.** The
-tests use random list names and drop them from the cloud afterwards, but they
-also publish `dbStatus` reports describing the test device. Plain MQTT over
+tests use random list names (`q` and 9 characters) and drop them again, but
+they also publish `dbStatus` reports describing the test device.
+
+Cleanup (`cloud/live_cleanup.h`): each test drops its lists and asks until the
+cloud confirms they are gone. What fails is tried again after the last test,
+and the result is printed (`Cleanup: ...`). If a run was stopped or crashed,
+the next run on the same topics drops its lists before it starts: the names
+are noted in `/build/cloud-lists` in the build volume. Only noted names are
+ever dropped, and never those of a run that is still going on. Plain MQTT over
 TCP only (no TLS). Exit code: 0 passed, 1 a test failed, 2 the server could
 not be used (connection, credentials, or no answer to a `query`; checked once
 before the tests start).
@@ -227,6 +235,12 @@ before the tests start).
 | `QUARKDB_CLOUD_TIMEOUT_MS` | longest wait for an answer (default 10000) |
 | `QUARKDB_CLOUD_QUIET_MS` | how long "nothing is sent" is watched (default 500) |
 | `QUARKDB_CLOUD_MAX_INBOUND` | the device's `maxInboundBytes` (default the library's, 1024); raise it to look past a server that sends larger chunks |
+
+Import/export tasks (`cloud/live_task_test.cpp`): the archive is uploaded to
+and downloaded from dummy URLs (`mocks/MockHttpClient.h`, no network), and the
+test itself hands `pushExport` / `pushImport` to the device. The real cloud
+receives the `task` stage messages and the lists an import changed. Not
+covered: the cloud sending the command, and a real file server.
 
 The device is still the library on the mocked SPIFFS, Serial and ESP, with
 the same sanitizers and for both platforms. MQTT is the real PubSubClient 2.8
@@ -244,8 +258,8 @@ over a socket (`cloud/mocks/WiFiClient.h`). The fixture in
 |------|--------|
 | `cloud/live_query_test.cpp` | `query` / `status`: `mid` correlation, several lists, up to date, lost / repeated / late answers, retries, cloud ahead, `disableSync()`, `dbStatus` |
 | `cloud/live_oplog_test.cpp` | Every write path online and offline, acks, rollover, lost / repeated / failed ops, gap `request`, random changes over a bad link, timestamp rules, value fidelity, every selector operator |
-| `cloud/live_snapshot_restore_test.cpp` | Chunked, empty, imported, interrupted and damaged snapshots; restore after a wipe or loss, on demand, with changes in between; damaged, missing, repeated, swapped, oversized and abandoned restores |
-| `cloud/live_delete_test.cpp` | Drop online, offline and lost, list created again, a device's whole life |
+| `cloud/live_snapshot_restore_test.cpp` | Chunked, empty, imported, interrupted and damaged snapshots; restore after a wipe (also of lists the sketch does not create) or loss, on demand, with changes in between; damaged, missing, repeated, swapped, oversized and abandoned restores |
+| `cloud/live_delete_test.cpp` | Drop online, offline and lost, not offered back after a reboot, list created again, a device's whole life |
 
 Not covered, because only the server can start them: `getReport`,
 `pushImport` and `pushExport`. They are tested with mocks

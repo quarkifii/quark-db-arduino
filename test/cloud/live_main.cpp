@@ -4,6 +4,7 @@
 
 // Checks once that the server can be tested at all, then runs the tests.
 // Without this a wrong password would be a hundred timeouts.
+#include "live_cleanup.h"
 #include "live_cloud_helpers.h"
 
 #include <iostream>
@@ -46,5 +47,9 @@ static bool cloudAnswers() {
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   if (!GTEST_FLAG_GET(list_tests) && !cloudAnswers()) return 2;
-  return RUN_ALL_TESTS();
+  if (GTEST_FLAG_GET(list_tests)) return RUN_ALL_TESTS();
+  LiveCleanup::dropLeftovers();
+  const int result = RUN_ALL_TESTS();
+  LiveCleanup::finish();
+  return result;
 }

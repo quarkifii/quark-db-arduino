@@ -478,5 +478,35 @@ TEST_F(CloudOplogTest, DisableListSyncRemovesTombstone) {
   seedSynced("cfg");
   ASSERT_TRUE(db.deleteList("cfg"));
   EXPECT_TRUE(db.disableListSync("cfg"));
-  EXPECT_TRUE(SPIFFS.paths().empty());
+  // only the note that the cloud copy is to be left alone
+  EXPECT_EQ(SPIFFS.paths(), (std::vector<std::string>{"/__quarkdb__/cfg.off"}));
+}
+
+// The metadata is rewritten now and then: whenever power is lost, the old or
+// the new one is there after the reboot, and the list is still synced
+TEST_F(CloudOplogTest, MetadataSurvivesPowerLossAtAnyPointOfARewrite) {
+  bool cut = true;
+  int point = 0;
+  for (; cut; point++) {
+    SCOPED_TRACE(point);
+    ASSERT_LT(point, 1000);
+    SPIFFS.reset();
+    ASSERT_TRUE(db.init(QUARKDB_SPIFFS_FILE_TYPE));
+    seedSynced("cfg");
+    const std::string id = inst("cfg");
+    SPIFFS.powerLossAfter(point);
+    QuarkListSyncOptions options;
+    options.restore = QUARK_RESTORE_NEVER;
+    db.enableListSync("cfg", options);  // rewrites it
+    cut = SPIFFS.poweredOff();
+    reboot();
+    ASSERT_TRUE(db.isListSyncEnabled("cfg"));
+    EXPECT_EQ(inst("cfg"), id);
+    EXPECT_EQ(seq("cfg"), 3);
+    if (!cut) {
+      EXPECT_EQ(info("cfg")["restore"].as<int>(), (int)QUARK_RESTORE_NEVER);
+    }
+    EXPECT_FALSE(SPIFFS.exists("/__quarkdb__/cfg.syn"));
+  }
+  EXPECT_GT(point, 10);
 }

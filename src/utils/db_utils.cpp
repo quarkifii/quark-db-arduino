@@ -391,6 +391,17 @@ String DBUtils::getReplayFileName(String listName) {
   return "/__quarkdb__/" + listName + ".rpl";
 }
 
+// New sync metadata before it replaces the old
+String DBUtils::getNewSyncMetaFileName(String listName) {
+  return "/__quarkdb__/" + listName + ".syn";
+}
+
+// Marker: sync was switched off for this list, so a copy the cloud
+// still has is neither restored nor dropped
+String DBUtils::getSyncOffFileName(String listName) {
+  return "/__quarkdb__/" + listName + ".off";
+}
+
 // Hex id from the hardware random source plus uptime and a counter, so two
 // lists created in the same run or the same list created on two boots differ
 String DBUtils::generateInstanceId() {

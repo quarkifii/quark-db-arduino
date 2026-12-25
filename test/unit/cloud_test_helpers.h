@@ -85,7 +85,27 @@ class CloudSyncTest : public QuarkDBTest {
   // Brings the broker connection up and runs the reconnect hook
   int connectAndSync() {
     EXPECT_TRUE(mqtt.connect("esp-1"));
-    return db.syncCloud();
+    return syncCloud();
+  }
+  // db.syncCloud() against a cloud without any other list: "queryLists" is
+  // answered and taken out of the published messages, so a test only sees
+  // what is about its own lists (cloud_query_lists_test.cpp tests the rest)
+  int syncCloud() {
+    int queried = db.syncCloud();
+    auto& out = mqtt.published();
+    for (size_t i = out.size(); i-- > 0;) {  // the latest one
+      JsonDocument doc;
+      if (deserializeJson(doc, out[i].payload) || doc["type"] != "queryLists") continue;
+      unsigned long mid = doc["mid"].as<unsigned long>();
+      out.erase(out.begin() + static_cast<long>(i));
+      EXPECT_TRUE(cloudSends(cloudListsJson(mid, "[]")));
+      break;
+    }
+    return queried;
+  }
+  static std::string cloudListsJson(unsigned long mid, const std::string& lists, long index = 0, bool last = true) {
+    return "{\"type\":\"cloudLists\",\"mid\":" + std::to_string(mid) + ",\"i\":" + std::to_string(index) +
+           ",\"last\":" + (last ? "true" : "false") + ",\"lists\":" + lists + "}";
   }
 
   // ---- what the device published ----

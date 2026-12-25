@@ -4,6 +4,8 @@
 
 #include "live_cloud_helpers.h"
 
+#include "live_cleanup.h"
+
 #include "reader/list_reader.h"
 
 #include <algorithm>
@@ -204,14 +206,10 @@ void LiveCloudTest::TearDown() {
   if (HasFailure()) {
     std::cout << "---- device log ----\n" << Serial.output() << "--------------------\n";
   }
-  waitMs_ = std::min(waitMs_, 3000UL);
-  if (!mqtt.connected() && !(connectLive(mqtt) && mqtt.subscribe(config.subscribeTopic.c_str()))) return;
-  for (auto& list : lists_) {
-    CloudStatus held = cloudStatus(list);
-    if (held.inst.empty()) continue;
-    probe("op", list, held.inst, held.seq + 1, ",\"op\":\"drop\"");
-  }
-  pump(20);
+  // Until the cloud confirms it; what fails here is tried again at the end
+  std::set<std::string> lists;
+  for (auto& list : lists_) lists.insert(list.str());
+  LiveCleanup::dropLists(mqtt, lists, waitMs_);
   mqtt.disconnect();
 }
 
@@ -219,6 +217,7 @@ String LiveCloudTest::newList() {
   static const std::string run = "q" + base36(rng()(), 6);
   static unsigned long counter = 0;
   lists_.push_back(String(run + base36(counter++, 3)));
+  LiveCleanup::noteList(lists_.back().str());  // before the cloud can know it
   return lists_.back();
 }
 
@@ -343,6 +342,15 @@ bool LiveCloudTest::waitForState(const String& list, const std::string& wanted) 
   return waitFor([&] { return state(list) == wanted; });
 }
 
+bool LiveCloudTest::waitForCloudLists() {
+  const bool answered = waitFor([&] {
+    auto chunks = received("cloudLists", "");
+    return !chunks.empty() && chunks.back()["last"].as<bool>();
+  });
+  EXPECT_TRUE(answered) << "the cloud did not answer \"queryLists\" with \"cloudLists\"";
+  return answered;
+}
+
 // ----------------------------------------------------------- messages ----
 
 static std::vector<JsonDocument> select(const std::vector<JsonDocument>& all, const std::string& type, const String& list) {
@@ -380,8 +388,22 @@ void LiveCloudTest::onMessage(char* topic, uint8_t* payload, unsigned int length
     return;
   }
   // Another list's traffic (a device or test run on the same topics)
+  auto mine = [&](const std::string& name) {
+    return std::any_of(lists_.begin(), lists_.end(), [&](const String& l) { return l.str() == name; });
+  };
   std::string name = message["list"] | "";
-  if (!name.empty() && std::none_of(lists_.begin(), lists_.end(), [&](const String& l) { return l.str() == name; })) return;
+  if (!name.empty() && !mine(name)) return;
+  if (message["type"] == "cloudLists") {
+    JsonArray lists = message["lists"].as<JsonArray>();
+    for (size_t i = lists.size(); i-- > 0;) {
+      if (!mine(lists[i]["list"] | "")) lists.remove(i);
+    }
+    inbound.push_back(message);
+    std::string own;
+    serializeJson(message, own);
+    db.handleMessage(topic, String(own));
+    return;
+  }
   inbound.push_back(message);
   if (!hook_ || message["type"] != hookType_) {
     // Straight from the client's buffer, as in a sketch

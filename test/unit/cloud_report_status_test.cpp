@@ -177,7 +177,8 @@ TEST_F(CloudReportStatusTest, DbStatusCarriesEnvelopeStorageAndDefaultConfigs) {
   EXPECT_TRUE(syncCfg["isSyncEnabled"].as<bool>());
   EXPECT_EQ(syncCfg["maxOplogBytes"].as<size_t>(), 4096u);
   EXPECT_EQ(syncCfg["maxPayloadBytes"].as<size_t>(), 1024u);
-  EXPECT_FALSE(syncCfg["restoreOnMismatch"].as<bool>());
+  EXPECT_TRUE(syncCfg["restoreOnMismatch"].as<bool>());
+  EXPECT_TRUE(syncCfg["forceRestore"].isNull());
   EXPECT_EQ(syncCfg["queryTimeoutMs"].as<unsigned long>(), 30000u);
   EXPECT_EQ(syncCfg["maxInboundBytes"].as<size_t>(), 1024u);
   EXPECT_EQ(syncCfg["maxRestoreBytes"].as<size_t>(), 65536u);
@@ -200,7 +201,7 @@ TEST_F(CloudReportStatusTest, DbStatusCarriesEnvelopeStorageAndDefaultConfigs) {
 TEST_F(CloudReportStatusTest, DbStatusReflectsModifiedSyncAndCoreConfigsIncludingCli) {
   config.maxOplogBytes = 8192;
   config.maxPayloadBytes = 2048;
-  config.restoreOnMismatch = true;
+  config.restoreOnMismatch = false;
   config.queryTimeoutMs = 15000;
   config.maxInboundBytes = 1536;
   config.maxRestoreBytes = 32768;
@@ -228,7 +229,7 @@ TEST_F(CloudReportStatusTest, DbStatusReflectsModifiedSyncAndCoreConfigsIncludin
   EXPECT_TRUE(syncCfg["isSyncEnabled"].as<bool>());
   EXPECT_EQ(syncCfg["maxOplogBytes"].as<size_t>(), 8192u);
   EXPECT_EQ(syncCfg["maxPayloadBytes"].as<size_t>(), 2048u);
-  EXPECT_TRUE(syncCfg["restoreOnMismatch"].as<bool>());
+  EXPECT_FALSE(syncCfg["restoreOnMismatch"].as<bool>());
   EXPECT_EQ(syncCfg["queryTimeoutMs"].as<unsigned long>(), 15000u);
   EXPECT_EQ(syncCfg["maxInboundBytes"].as<size_t>(), 1536u);
   EXPECT_EQ(syncCfg["maxRestoreBytes"].as<size_t>(), 32768u);

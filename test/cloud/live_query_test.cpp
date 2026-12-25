@@ -53,8 +53,9 @@ TEST_F(LiveCloudQuery, NothingIsSentWhenTheCloudIsUpToDate) {
   clearMessages();
   sync(list);
   quiet();
-  ASSERT_EQ(transport.sent.size(), 1u);
+  ASSERT_EQ(transport.sent.size(), 2u);
   EXPECT_EQ(transport.sent[0]["type"], "query");
+  EXPECT_EQ(transport.sent[1]["type"], "queryLists");
 }
 
 TEST_F(LiveCloudQuery, ChangesMadeBeforeTheAnswerWaitForIt) {
@@ -202,6 +203,7 @@ TEST_F(LiveCloudQuery, StatusReportsAreAccepted) {
     createSynced(lists.back());
   }
   sync(lists);
+  ASSERT_TRUE(waitForCloudLists());  // no report before
   clearMessages();
   advanceMillis(31000);
   ASSERT_TRUE(db.reportStatus());

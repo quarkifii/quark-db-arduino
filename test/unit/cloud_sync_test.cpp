@@ -53,15 +53,15 @@ TEST_F(CloudSyncTest, SyncCloudSubscribesAndQueriesEachSyncedList) {
 TEST_F(CloudSyncTest, SyncCloudFailsWhenOfflineOrNotEnabled) {
   ASSERT_TRUE(db.createList("cfg"));
   ASSERT_TRUE(db.enableListSync("cfg"));
-  EXPECT_EQ(db.syncCloud(), -1);  // enableSync() not called
+  EXPECT_EQ(syncCloud(), -1);  // enableSync() not called
   ASSERT_TRUE(enableSync());
-  EXPECT_EQ(db.syncCloud(), -1);  // broker connection down
+  EXPECT_EQ(syncCloud(), -1);  // broker connection down
   EXPECT_EQ(publishedCount(), 0u);
   mqtt.connect("esp-1");
   mqtt.failSubscribe(true);
-  EXPECT_EQ(db.syncCloud(), -1);
+  EXPECT_EQ(syncCloud(), -1);
   mqtt.failSubscribe(false);
-  EXPECT_EQ(db.syncCloud(), 1);
+  EXPECT_EQ(syncCloud(), 1);
 }
 
 TEST_F(CloudSyncTest, SyncCloudWithNoSyncedListsDoesNothing) {
@@ -185,30 +185,16 @@ TEST_F(CloudSyncTest, StatusAheadOfDeviceSendsSnapshot) {
   EXPECT_EQ(cloudSeq("cfg"), 3);
 }
 
-TEST_F(CloudSyncTest, InstanceMismatchDefaultsToDeviceWins) {
+TEST_F(CloudSyncTest, InstanceMismatchWithoutRestoreTheDeviceWins) {
+  config.restoreOnMismatch = false;
   seedSynced("cfg");
   connectAndSync();
   clearPublished();
   EXPECT_TRUE(cloudSends(statusJson("cfg", "some-other-instance", 50)));
   ASSERT_EQ(types(), (std::vector<std::string>{"snapshot"}));
   EXPECT_EQ(message(0)["inst"].as<std::string>(), inst("cfg"));
-  EXPECT_EQ(db.getRecordCount("cfg"), 3);  // local data untouched
+  EXPECT_EQ(findNames("cfg", "{}"), (Names{"alice", "bob", "carol"}));  // local data untouched
   EXPECT_EQ(state("cfg"), "insync");
-}
-
-TEST_F(CloudSyncTest, UnknownInstanceIsNotRestoredWithoutForce) {
-  // Every list has its own instance id: a cloud copy of another instance
-  // (a new list of the same name, another device, a wiped flash) does not
-  // overwrite the local list unless QUARK_RESTORE_FORCE is set
-  config.restoreOnMismatch = true;
-  seedSynced("cfg");
-  connectAndSync();
-  clearPublished();
-  EXPECT_TRUE(cloudSends(statusJson("cfg", "cloud-inst", 50)));
-  ASSERT_EQ(types(), (std::vector<std::string>{"snapshot"}));
-  EXPECT_EQ(message(0)["inst"].as<std::string>(), inst("cfg"));
-  EXPECT_EQ(state("cfg"), "insync");
-  EXPECT_EQ(findNames("cfg", "{}"), (Names{"alice", "bob", "carol"}));
   // and the list keeps syncing
   clearPublished();
   ASSERT_TRUE(add("cfg", R"({"name":"dave"})"));
@@ -217,8 +203,8 @@ TEST_F(CloudSyncTest, UnknownInstanceIsNotRestoredWithoutForce) {
   EXPECT_EQ(oplogLines("cfg").size(), 4u);
 }
 
-TEST_F(CloudSyncTest, InstanceMismatchWithForceRestorePullsCloudCopy) {
-  config.forceRestore = true;
+TEST_F(CloudSyncTest, InstanceMismatchPullsCloudCopyByDefault) {
+  ASSERT_TRUE(config.restoreOnMismatch);
   seedSynced("cfg");
   connectAndSync();
   clearPublished();
@@ -247,35 +233,40 @@ TEST_F(CloudSyncTest, InstanceMismatchWithForceRestorePullsCloudCopy) {
 }
 
 TEST_F(CloudSyncTest, PerListRestoreOptionOverridesGlobal) {
-  config.forceRestore = true;
-  ASSERT_TRUE(db.createList("never"));
-  ASSERT_TRUE(db.createList("inherit"));
-  ASSERT_TRUE(enableSync());
-  QuarkListSyncOptions never;
-  never.restore = QUARK_RESTORE_NEVER;
-  ASSERT_TRUE(db.enableListSync("never", never));
-  ASSERT_TRUE(db.enableListSync("inherit"));
+  for (bool global : {true, false}) {
+    SCOPED_TRACE(global);
+    config.restoreOnMismatch = global;
+    ASSERT_TRUE(enableSync());
+    const std::pair<const char*, QuarkRestoreMode> lists[] = {
+        {"never", QUARK_RESTORE_NEVER}, {"always", QUARK_RESTORE_ON_MISMATCH}, {"inherit", QUARK_RESTORE_INHERIT}};
+    for (auto& list : lists) {
+      ASSERT_TRUE(db.getRecordCount(list.first) >= 0 || db.createList(list.first));
+      QuarkListSyncOptions options;
+      options.restore = list.second;
+      db.disableListSync(list.first);
+      ASSERT_TRUE(db.enableListSync(list.first, options));
+    }
+    connectAndSync();
+    clearPublished();
+    for (auto& list : lists) EXPECT_TRUE(cloudSends(statusJson(list.first, "x", 1)));
+    EXPECT_EQ(types(), (std::vector<std::string>{"snapshot", "restore", global ? "restore" : "snapshot"}));
+  }
+}
+
+// 2 was QUARK_RESTORE_FORCE before there was a single flag
+TEST_F(CloudSyncTest, StoredForceModeIsReadAsRestoreOnMismatch) {
+  config.restoreOnMismatch = false;
+  seedSynced("cfg");
+  std::string meta = SPIFFS.readRaw(syncPath("cfg"));
+  size_t at = meta.find("\"restore\":-1");
+  ASSERT_NE(at, std::string::npos) << meta;
+  SPIFFS.writeRaw(syncPath("cfg"), meta.replace(at, 12, "\"restore\":2"));
+  reboot();
+  EXPECT_EQ(info("cfg")["restore"].as<int>(), (int)QUARK_RESTORE_ON_MISMATCH);
   connectAndSync();
   clearPublished();
-  EXPECT_TRUE(cloudSends(statusJson("never", "x", 1)));
-  EXPECT_TRUE(cloudSends(statusJson("inherit", "x", 1)));
-  EXPECT_EQ(types(), (std::vector<std::string>{"snapshot", "restore"}));
-
-  config.forceRestore = false;
-  ASSERT_TRUE(enableSync());
-  ASSERT_TRUE(db.createList("always"));
-  ASSERT_TRUE(db.createList("matching"));
-  QuarkListSyncOptions always;
-  always.restore = QUARK_RESTORE_FORCE;
-  ASSERT_TRUE(db.enableListSync("always", always));
-  QuarkListSyncOptions matching;
-  matching.restore = QUARK_RESTORE_ON_MISMATCH;  // only its own instance is restored
-  ASSERT_TRUE(db.enableListSync("matching", matching));
-  db.syncCloud();
-  clearPublished();
-  EXPECT_TRUE(cloudSends(statusJson("always", "x", 1)));
-  EXPECT_TRUE(cloudSends(statusJson("matching", "x", 1)));
-  EXPECT_EQ(types(), (std::vector<std::string>{"restore", "snapshot"}));
+  EXPECT_TRUE(cloudSends(statusJson("cfg", "x", 1)));
+  EXPECT_EQ(types(), (std::vector<std::string>{"restore"}));
 }
 
 TEST_F(CloudSyncTest, DropsFromRolloverSendSnapshotInsteadOfOps) {
@@ -447,7 +438,7 @@ TEST_F(CloudSyncTest, DisableSyncStopsPublishingButKeepsLogging) {
   EXPECT_EQ(publishedCount(), 0u);
   EXPECT_EQ(oplogLines("cfg").size(), 4u);
   EXPECT_FALSE(cloudSends(statusJson("cfg", inst("cfg"), 3)));
-  EXPECT_EQ(db.syncCloud(), -1);
+  EXPECT_EQ(syncCloud(), -1);
   EXPECT_EQ(db.restoreFromCloud("cfg"), -1);
 }
 
@@ -488,7 +479,7 @@ TEST_F(CloudSyncTest, AcksCorrelateByMessageIdInAnyOrder) {
   // the device assumed delivery optimistically; acks only confirm
   EXPECT_EQ(cloudSeq("cfg"), 6);
   // simulate a cloud that was in fact behind, then acks out of order
-  db.syncCloud();
+  syncCloud();
   ASSERT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), 3)));  // re-sends 4,5,6 with new mids
   clearPublished();
   EXPECT_EQ(cloudSeq("cfg"), 6);
@@ -684,7 +675,7 @@ TEST_F(CloudSyncTest, QueryThatCouldNotBePublishedIsRetried) {
   seedSynced("cfg");
   ASSERT_TRUE(mqtt.connect("esp-1"));
   mqtt.failNextPublishes(1);
-  EXPECT_EQ(db.syncCloud(), 0);
+  EXPECT_EQ(syncCloud(), 0);
   EXPECT_EQ(state("cfg"), "unknown");
   clearPublished();
   advanceMillis(9900);
@@ -1129,7 +1120,7 @@ TEST_F(CloudSyncTest, NothingIsReplayedWhenNoChangeWasMadeDuringTheRestore) {
 }
 
 TEST_F(CloudSyncTest, ChangesMadeDuringAFailedRestoreStayInTheOplog) {
-  config.forceRestore = true;
+  config.restoreOnMismatch = true;
   config.restoreTimeoutMs = 5000;
   seedSynced("cfg");
   connectAndSync();
@@ -1217,7 +1208,7 @@ TEST_F(CloudSyncTest, DeleteListOnlinePublishesDropAndKeepsTheTombstoneUntilConf
   EXPECT_EQ(SPIFFS.paths(), (std::vector<std::string>{syncPath("cfg")}));
   EXPECT_EQ(info("cfg")["history"].as<std::string>(), id);
   // a list created again meanwhile is never overwritten by the deleted copy, even forced
-  config.forceRestore = true;
+  config.restoreOnMismatch = true;
   ASSERT_TRUE(enableSync());
   ASSERT_TRUE(db.createList("cfg"));
   ASSERT_TRUE(db.enableListSync("cfg"));
@@ -1316,7 +1307,7 @@ TEST_F(CloudSyncTest, TombstoneDropsOnlyAnInstanceItDeleted) {
 }
 
 TEST_F(CloudSyncTest, DeletedInstancesAreNeverRestoredEvenWhenAllowed) {
-  config.forceRestore = true;
+  config.restoreOnMismatch = true;
   // three incarnations while offline, the cloud only ever saw the first
   seedSynced("cfg");
   std::string first = inst("cfg");
@@ -1355,7 +1346,7 @@ TEST_F(CloudSyncTest, DeletedInstancesAreNeverRestoredEvenWhenAllowed) {
   EXPECT_TRUE(cloudSends(statusJson("cfg", third, 4)));
   EXPECT_EQ(types(), (std::vector<std::string>{"snapshot"}));
   // an instance the device never knew is restored, as forced
-  db.syncCloud();
+  syncCloud();
   clearPublished();
   EXPECT_TRUE(cloudSends(statusJson("cfg", "never-seen", 1)));
   EXPECT_EQ(types(), (std::vector<std::string>{"restore"}));
@@ -1391,6 +1382,7 @@ TEST_F(CloudSyncTest, LostListIsRestoredFromTheCloudWhenAllowed) {
 }
 
 TEST_F(CloudSyncTest, LostListWithoutRestoreOptionIsPushedAsSnapshot) {
+  config.restoreOnMismatch = false;
   seedSynced("cfg");
   std::string id = inst("cfg");
   SPIFFS.remove(listPath("cfg").c_str());
@@ -1781,7 +1773,7 @@ TEST_F(CloudSyncTest, OneQueryGetsAtMostOneAnswerActedOn) {
   for (int i = 0; i < 10; i++) cloudSends(statusJson("cfg", "", 0));
   EXPECT_EQ(publishedCount(), 0u);
   // until the device asks again
-  db.syncCloud();
+  syncCloud();
   clearPublished();
   EXPECT_TRUE(cloudSends(statusJson("cfg", "", 0)));
   EXPECT_EQ(types(), (std::vector<std::string>{"snapshot"}));
@@ -1790,7 +1782,7 @@ TEST_F(CloudSyncTest, OneQueryGetsAtMostOneAnswerActedOn) {
 TEST_F(CloudSyncTest, UnsolicitedStatusDoesNotMakeAQueriedListSkipItsAnswer) {
   // The only status acted on is the one answering the open query, and it
   // is acted on once: a tombstone or restore cannot be triggered twice.
-  config.forceRestore = true;
+  config.restoreOnMismatch = true;
   seedSynced("cfg");
   connectAndSync();
   clearPublished();
@@ -1891,7 +1883,7 @@ TEST_F(CloudSyncTest, RestoreWhoseChunksStopComingIsAbandoned) {
   ASSERT_TRUE(add("cfg", R"({"name":"later"})"));
   EXPECT_EQ(types(), (std::vector<std::string>{"query"}));  // back to the normal handshake
   // syncCloud() does not re-request a restore on its own either
-  db.syncCloud();
+  syncCloud();
   for (auto& t : types()) EXPECT_NE(t, "restore");
 }
 
@@ -1900,7 +1892,7 @@ TEST_F(CloudSyncTest, SyncCloudDoesNotInterruptAPendingRestore) {
   mqtt.connect("esp-1");
   ASSERT_EQ(db.restoreFromCloud("cfg"), 1);
   clearPublished();
-  EXPECT_EQ(db.syncCloud(), 0);  // the list keeps waiting for its chunks, no new query
+  EXPECT_EQ(syncCloud(), 0);  // the list keeps waiting for its chunks, no new query
   EXPECT_EQ(publishedCount(), 0u);
   EXPECT_EQ(state("cfg"), "restoring");
 }
