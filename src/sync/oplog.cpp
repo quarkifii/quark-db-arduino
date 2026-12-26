@@ -278,6 +278,14 @@ bool DBOplog::isEnabled(const String& listName) {
   return s != NULL && s->inst.length() > 0;
 }
 
+static void resetQueryState(SyncListState* s) {
+  s->queriedAt = 0;
+  s->queryMid = 0;
+  s->queryFirstMid = 0;
+  s->queryRetries = 0;
+  s->queryFailed = false;
+}
+
 bool DBOplog::enable(const String& listName, QuarkRestoreMode restore) {
   SyncListState* s = get(listName);
   if (s == NULL) {
@@ -295,6 +303,7 @@ bool DBOplog::enable(const String& listName, QuarkRestoreMode restore) {
     s->state = QUARK_SYNC_UNKNOWN;
     s->cloudSeq = -1;
     s->restoreFromSeq = -1;
+    resetQueryState(s);
     forgetSent(s);
     clearLog(listName);
   }
@@ -398,6 +407,7 @@ bool DBOplog::markDropped(const String& listName) {
   s->state = QUARK_SYNC_UNKNOWN;
   s->cloudSeq = -1;
   s->restoreFromSeq = -1;
+  resetQueryState(s);
   forgetSent(s);
   clearLog(listName);
   return save(s);
@@ -414,6 +424,7 @@ bool DBOplog::markLost(const String& listName) {
   rememberFormat(s);  // may have been created again in another form
   s->state = QUARK_SYNC_UNKNOWN;
   s->cloudSeq = -1;
+  resetQueryState(s);
   return save(s);
 }
 

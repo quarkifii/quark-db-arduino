@@ -185,6 +185,18 @@ TEST_F(CloudSyncTest, StatusAheadOfDeviceSendsSnapshot) {
   EXPECT_EQ(cloudSeq("cfg"), 3);
 }
 
+TEST_F(CloudSyncTest, NegativeStatusSeqSendsSnapshotInsteadOfStickingInSync) {
+  seedSynced("cfg");
+  connectAndSync();
+  clearPublished();
+  EXPECT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), -1)));
+  ASSERT_EQ(types(), (std::vector<std::string>{"snapshot"}));
+  EXPECT_EQ(message(0)["seq"].as<long>(), 3);
+  EXPECT_EQ(state("cfg"), "insync");
+  EXPECT_EQ(cloudSeq("cfg"), 3);
+  EXPECT_EQ(pending("cfg"), 0);
+}
+
 TEST_F(CloudSyncTest, InstanceMismatchWithoutRestoreTheDeviceWins) {
   config.restoreOnMismatch = false;
   seedSynced("cfg");
@@ -925,6 +937,57 @@ TEST_F(CloudSyncTest, SnapshotPublishFailureLeavesStateUnknown) {
   // a later change asks again instead of pushing blindly
   ASSERT_TRUE(add("cfg", R"({"name":"dave"})"));
   EXPECT_EQ(types(), (std::vector<std::string>{"query"}));
+}
+
+TEST_F(CloudSyncTest, FailedSnapshotIsQueriedAgainByReportStatus) {
+  config.queryTimeoutMs = 10000;
+  seedSynced("cfg");
+  connectAndSync();
+  clearPublished();
+  mqtt.failNextPublishes(1);
+  EXPECT_FALSE(cloudSends(statusJson("cfg", inst("cfg"), -1)));
+  EXPECT_EQ(publishedCount(), 0u);
+  EXPECT_EQ(state("cfg"), "unknown");
+  EXPECT_EQ(cloudSeq("cfg"), -1);
+
+  advanceMillis(9900);
+  db.reportStatus();
+  EXPECT_EQ(countType(types(), "query"), 0u);
+  advanceMillis(100);
+  db.reportStatus();
+  ASSERT_EQ(countType(types(), "query"), 1u);
+  EXPECT_EQ(state("cfg"), "queried");
+
+  clearPublished();
+  EXPECT_TRUE(cloudSends(statusJson("cfg", inst("cfg"), -1)));
+  ASSERT_EQ(types(), (std::vector<std::string>{"snapshot"}));
+  EXPECT_EQ(state("cfg"), "insync");
+  EXPECT_EQ(cloudSeq("cfg"), 3);
+  EXPECT_EQ(pending("cfg"), 0);
+}
+
+TEST_F(CloudSyncTest, FailedOnlineDropIsQueriedAgainByReportStatus) {
+  config.queryTimeoutMs = 10000;
+  seedSynced("cfg");
+  std::string oldInst = inst("cfg");
+  connectAndSync();
+  ASSERT_TRUE(cloudSends(statusJson("cfg", oldInst, 3)));
+  clearPublished();
+
+  mqtt.failNextPublishes(1);
+  EXPECT_TRUE(db.deleteList("cfg"));
+  EXPECT_EQ(publishedCount(), 0u);
+  EXPECT_EQ(state("cfg"), "unknown");
+
+  advanceMillis(10000);
+  db.reportStatus();
+  ASSERT_EQ(countType(types(), "query"), 1u);
+  EXPECT_EQ(state("cfg"), "queried");
+
+  clearPublished();
+  EXPECT_TRUE(cloudSends(statusJson("cfg", oldInst, 3)));
+  ASSERT_EQ(types(), (std::vector<std::string>{"op"}));
+  EXPECT_EQ(message(0)["op"].as<std::string>(), "drop");
 }
 
 TEST_F(CloudSyncTest, SnapshotOfMissingListFails) {

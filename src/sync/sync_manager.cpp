@@ -77,6 +77,15 @@ static void readStorageStats(size_t& usedSpiffs, size_t& availableSpiffs, size_t
 #define QUARKDB_LISTS_WAITING 1
 #define QUARKDB_LISTS_KNOWN 2
 
+// Marks a list as needing a fresh query on the next retry window.
+static void markQueryNeeded(SyncListState* s) {
+  s->state = QUARK_SYNC_UNKNOWN;
+  s->queryMid = 0;
+  s->queryFirstMid = 0;
+  s->queryFailed = true;
+  s->queriedAt = millis();
+}
+
 DBSyncManager::DBSyncManager() {
   oplog = NULL;
   readProcessor = NULL;
@@ -400,8 +409,8 @@ void DBSyncManager::onListDeleted(const String& listName) {
   if (!oplog->markDropped(listName)) {
     return;
   }
-  if (online()) {
-    sendDrop(s, inst);
+  if (online() && !sendDrop(s, inst)) {
+    markQueryNeeded(s);
   }
 }
 
@@ -455,6 +464,9 @@ void DBSyncManager::afterLocalChange(const String& listName, long seq) {
     return;
   }
   checkRestoreTimeout(s);
+  if (s->state == QUARK_SYNC_IN_SYNC && s->cloudSeq < 0) {
+    s->state = QUARK_SYNC_UNKNOWN;
+  }
   if (s->state == QUARK_SYNC_IN_SYNC) {
     pushPending(s);
   } else if (s->state == QUARK_SYNC_UNKNOWN) {
@@ -499,10 +511,7 @@ bool DBSyncManager::sendQuery(SyncListState* s) {
   bool waiting = s->state == QUARK_SYNC_QUERIED && s->queryMid != 0;
   s->queriedAt = millis();  // also paces the retry of a failed publish
   if (!publish(msg)) {
-    s->state = QUARK_SYNC_UNKNOWN;
-    s->queryMid = 0;
-    s->queryFirstMid = 0;
-    s->queryFailed = true;
+    markQueryNeeded(s);
     return false;
   }
   if (waiting) {
@@ -562,13 +571,16 @@ void DBSyncManager::retryQueries() {
     if (s == NULL) {
       continue;
     }
-    if (s->state == QUARK_SYNC_QUERIED) {
+    if (s->state == QUARK_SYNC_IN_SYNC && s->cloudSeq < 0) {
+      Serial.println("Sync: cloud seq unknown, querying again ->" + s->name);
+      sendQuery(s);
+    } else if (s->state == QUARK_SYNC_QUERIED) {
       if (now - s->queriedAt >= queryRetryWait(s)) {
         Serial.println("Sync: no answer from cloud, querying again ->" + s->name +
                        " (retry " + String((unsigned int)s->queryRetries + 1) + ")");
         sendQuery(s);
       }
-    } else if (s->state == QUARK_SYNC_UNKNOWN && s->queryFailed &&
+    } else if (s->state == QUARK_SYNC_UNKNOWN && s->queryFailed && !s->autoRestoreFailed &&
                (s->inst.length() > 0 || s->history.length() > 0) &&
                now - s->queriedAt >= config.queryTimeoutMs) {
       Serial.println("Sync: query was not sent, trying again ->" + s->name);
@@ -638,6 +650,7 @@ bool DBSyncManager::sendDrop(SyncListState* s, const String& inst) {
 // published, or -1 if one could not be sent.
 int DBSyncManager::pushPending(SyncListState* s) {
   if (s->cloudSeq < 0) {
+    markQueryNeeded(s);
     return -1;
   }
   if (s->cloudSeq >= s->seq) {
@@ -771,7 +784,7 @@ int DBSyncManager::pushSnapshot(SyncListState* s) {
                  "],\"crc\":" + String(crc) + ",\"count\":" + String(count) + "}");
   }
   if (!ok) {
-    s->state = QUARK_SYNC_UNKNOWN;
+    markQueryNeeded(s);
     return -1;
   }
   DBOplog::rememberSent(s, mid, s->seq);  // the last chunk commits the snapshot
@@ -1229,8 +1242,8 @@ bool DBSyncManager::handleStatus(SyncListState* s, JsonObject msg) {
     }
     return pushSnapshot(s) >= 0;
   }
-  if (cloudSeq > s->seq) {
-    // Cloud is ahead of a master that never went back: realign it
+  if (cloudSeq < 0 || cloudSeq > s->seq) {
+    // Cloud has no valid sequence or is ahead of a master that never went back: realign it
     return pushSnapshot(s) >= 0;
   }
   s->cloudSeq = cloudSeq;
