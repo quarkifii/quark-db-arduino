@@ -177,6 +177,9 @@ bool DBOplog::load(SyncListState* state) {
   state->inst = String(doc["inst"] | "");
   state->history = String(doc["hist"] | "");
   state->seq = doc["seq"] | 0L;
+  if (state->seq < 0) {
+    state->seq = 0;
+  }
   state->restore = (int8_t)(doc["restore"] | (int)QUARK_RESTORE_INHERIT);
   if (state->restore > QUARK_RESTORE_ON_MISMATCH) {
     state->restore = QUARK_RESTORE_ON_MISMATCH;  // was QUARK_RESTORE_FORCE in earlier versions

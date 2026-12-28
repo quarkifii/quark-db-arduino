@@ -724,6 +724,9 @@ int DBSyncManager::pushSnapshot(SyncListState* s) {
     Serial.println("ERROR: Sync could not read list ->" + s->name);
     return -1;
   }
+  if (s->seq < 0) {
+    s->seq = 0;
+  }
   size_t limit = payloadLimit();
   // Each chunk gets its own message id; the header size does not depend on it
   String tail = ",\"seq\":" + String(s->seq) + ",\"i\":";
@@ -1196,7 +1199,8 @@ void DBSyncManager::restoreCloudOnly(JsonObject entry) {
   String listType = entry["listType"] | "";
   s->format = listType == "timestamp" ? QUARKDB_SYNC_FORMAT_TIMESTAMP
                                       : (listType == "compact" ? QUARKDB_SYNC_FORMAT_COMPACT : QUARKDB_SYNC_FORMAT_JSON);
-  s->seq = entry["seq"] | 0L;
+  long seq = entry["seq"] | 0L;
+  s->seq = seq >= 0 ? seq : 0;
   Serial.println("Sync: list is only in the cloud, restoring ->" + listName);
   sendRestore(s, inst, listType == "timestamp");
 }
@@ -1502,7 +1506,7 @@ bool DBSyncManager::handleSnapshot(SyncListState* s, JsonObject msg) {
   }
   // Changes made locally while the restore was pending are not lost: their
   // oplog entries are set aside and applied to the restored copy below
-  long localSeq = s->seq;
+  long localSeq = s->seq >= 0 ? s->seq : 0;
   long fromSeq = s->restoreFromSeq < 0 ? localSeq : s->restoreFromSeq;
   s->restoreFromSeq = -1;
   String replayFile = dbUtils->getReplayFileName(s->name);

@@ -438,3 +438,35 @@ TEST_F(CloudQueryListsTest, OtherTopicsAreAskedAgain) {
   db.syncCloud();
   EXPECT_EQ(count("queryLists"), 2u);
 }
+
+TEST_F(CloudQueryListsTest, CloudNegativeSeqDoesNotLoopSnapshotAndQuery) {
+  ASSERT_TRUE(enableSync());
+  EXPECT_EQ(connectRaw(), 0);
+  EXPECT_TRUE(cloudHolds(entry("cfg", "c1", -1)));
+  ASSERT_EQ(types(), (std::vector<std::string>{"queryLists", "restore"}));
+  EXPECT_EQ(message(1)["seq"].as<long>(), 0);
+
+  clearPublished();
+  std::string snap = snapshotJson("cfg", "c1", -1, 0, true, "[]");
+  snap.insert(1, "\"listType\":\"jsonl\",");
+  EXPECT_TRUE(cloudSends(snap));
+  ASSERT_EQ(types(), (std::vector<std::string>{"query"}));
+  EXPECT_EQ(seq("cfg"), 0);
+  EXPECT_EQ(message(0)["seq"].as<long>(), 0);
+
+  clearPublished();
+  EXPECT_TRUE(cloudSends(statusJson("cfg", "c1", -1)));
+  ASSERT_EQ(types(), (std::vector<std::string>{"snapshot"}));
+  EXPECT_EQ(message(0)["seq"].as<long>(), 0);
+  EXPECT_EQ(state("cfg"), "insync");
+  EXPECT_EQ(cloudSeq("cfg"), 0);
+  EXPECT_EQ(seq("cfg"), 0);
+
+  // Subsequent reportStatus() ticks must not re-query or re-send the snapshot
+  clearPublished();
+  for (int i = 0; i < 5; i++) {
+    advanceMillis(1000);
+    db.reportStatus();
+  }
+  EXPECT_EQ(publishedCount(), 0u);
+}
