@@ -152,6 +152,8 @@ class DBSyncManager : public DBWriteListener {
     int maxRecords;
     int maxRecordSize;
     int maxListCount;
+    int maxCachedList;
+    int maxCacheRecordsSize;
     unsigned long lastReportAt;
     // "queryLists": the answer awaited, its next chunk and the retries
     uint8_t listsState;
@@ -159,7 +161,11 @@ class DBSyncManager : public DBWriteListener {
     unsigned long listsAskedAt;
     long listsChunk;
     uint8_t listsRetries;
-    bool reportDeferred;   // a "getReport" waits until reportHeld() ends
+    bool hasConnected;        // true once connected; before that, setup keeps the 30s initial delay
+    bool reportDeferred;      // a "getReport" waits until reportHeld() ends
+    bool pendingConfigReport; // a post-connect config change waits for reconnect/reportStatus
+    void markConnected();
+    void notifyConfigChanged();
     bool reportHeld();
     bool processMessage(const char* topic, const String& payload);
     unsigned long newMid();
@@ -206,6 +212,7 @@ class DBSyncManager : public DBWriteListener {
     void init(DBOplog* oplog, DBReadProcessor* readProcessor = NULL, DBCacheManager* cacheManager = NULL,
               DBWriteProcessor* writeProcessor = NULL);
     void setCoreConfig(int maxRecords, int maxRecordSize, int maxListCount = __QUARKDB_MAX_LIST_COUNT__);
+    void setCacheConfig(int maxCachedList, int maxCacheRecordsSize);
     bool enableSync(QuarkTransport* transport, const QuarkSyncConfig& config);
     void disableSync();
     bool isSyncEnabled();

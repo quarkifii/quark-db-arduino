@@ -1594,7 +1594,7 @@ struct FakeCloud {
     JsonDocument msg;
     ASSERT_FALSE(deserializeJson(msg, payload)) << payload;
     std::string type = msg["type"].as<std::string>();
-    if (type == "query" || type == "restore") return;
+    if (type == "query" || type == "restore" || type == "dbStatus") return;
     if (type == "snapshot") {
       if (msg["i"].as<long>() == 0) docs.clear();
       for (JsonVariant doc : msg["docs"].as<JsonArray>()) docs.push_back(serialize(doc));

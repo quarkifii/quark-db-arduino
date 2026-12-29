@@ -100,10 +100,14 @@ DBSyncManager::DBSyncManager() {
   listsAskedAt = 0;
   listsChunk = 0;
   listsRetries = 0;
+  hasConnected = false;
   reportDeferred = false;
+  pendingConfigReport = false;
   maxRecords = __QUARKDB_MAX_RECORDS__;
   maxRecordSize = __QUARKDB_MAX_RECORD_SIZE__;
   maxListCount = __QUARKDB_MAX_LIST_COUNT__;
+  maxCachedList = __QUARKDB_MAX_CACHED_LISTS__;
+  maxCacheRecordsSize = __QUARKDB_MAX_CACHE_RECORDS_SIZE__;
   lastReportAt = millis();
 }
 
@@ -131,14 +135,64 @@ void DBSyncManager::init(DBOplog* oplog, DBReadProcessor* readProcessor, DBCache
   this->cacheManager = cacheManager;
   this->writeProcessor = writeProcessor;
   this->listsState = QUARKDB_LISTS_NEEDED;
+  this->hasConnected = false;
+  this->reportDeferred = false;
+  this->pendingConfigReport = false;
+  this->maxCachedList = cacheManager != NULL ? cacheManager->getMaxCachedLists() : __QUARKDB_MAX_CACHED_LISTS__;
+  this->maxCacheRecordsSize = cacheManager != NULL ? cacheManager->getMaxCacheRecordsSize() : __QUARKDB_MAX_CACHE_RECORDS_SIZE__;
   this->lastReportAt = millis();
   cloudTask.init(this, readProcessor, writeProcessor);
 }
 
+static bool syncConfigFieldsDiffer(const QuarkSyncConfig& a, const QuarkSyncConfig& b) {
+  return a.maxOplogBytes != b.maxOplogBytes ||
+         a.maxPayloadBytes != b.maxPayloadBytes ||
+         a.restoreOnMismatch != b.restoreOnMismatch ||
+         a.queryTimeoutMs != b.queryTimeoutMs ||
+         a.maxInboundBytes != b.maxInboundBytes ||
+         a.maxRestoreBytes != b.maxRestoreBytes ||
+         a.restoreTimeoutMs != b.restoreTimeoutMs ||
+         a.minCloudRequestIntervalMs != b.minCloudRequestIntervalMs ||
+         a.taskChunkBytes != b.taskChunkBytes;
+}
+
+void DBSyncManager::markConnected() {
+  if (transportConnected()) {
+    hasConnected = true;
+  }
+}
+
+void DBSyncManager::notifyConfigChanged() {
+  markConnected();
+  if (!hasConnected) {
+    return;  // setup phase before first connection: keep 30s initial delay
+  }
+  if (transportConnected() && config.publishTopic.length() > 0 && !reportHeld()) {
+    if (!sendStatusReport()) {
+      pendingConfigReport = true;
+    }
+    return;
+  }
+  pendingConfigReport = true;
+}
+
 void DBSyncManager::setCoreConfig(int maxRecords, int maxRecordSize, int maxListCount) {
+  bool changed = this->maxRecords != maxRecords || this->maxRecordSize != maxRecordSize || this->maxListCount != maxListCount;
   this->maxRecords = maxRecords;
   this->maxRecordSize = maxRecordSize;
   this->maxListCount = maxListCount;
+  if (changed) {
+    notifyConfigChanged();
+  }
+}
+
+void DBSyncManager::setCacheConfig(int maxCachedList, int maxCacheRecordsSize) {
+  bool changed = this->maxCachedList != maxCachedList || this->maxCacheRecordsSize != maxCacheRecordsSize;
+  this->maxCachedList = maxCachedList;
+  this->maxCacheRecordsSize = maxCacheRecordsSize;
+  if (changed) {
+    notifyConfigChanged();
+  }
 }
 
 bool DBSyncManager::enableSync(QuarkTransport* transport, const QuarkSyncConfig& config) {
@@ -154,22 +208,32 @@ bool DBSyncManager::enableSync(QuarkTransport* transport, const QuarkSyncConfig&
     Serial.println("ERROR: Sync byte limits too small");
     return false;
   }
+  bool changed = !enabled || syncConfigFieldsDiffer(this->config, config);
   if (config.publishTopic != this->config.publishTopic || config.subscribeTopic != this->config.subscribeTopic) {
     listsState = QUARKDB_LISTS_NEEDED;  // another cloud account
   }
   this->transport = transport;
   this->config = config;
   this->enabled = true;
-  this->lastReportAt = millis();
+  if (!hasConnected && !transportConnected()) {
+    this->lastReportAt = millis();
+  }
   if (oplog != NULL) {
     oplog->setMaxBytes(config.maxOplogBytes);
+  }
+  if (changed) {
+    notifyConfigChanged();
   }
   return true;
 }
 
 void DBSyncManager::disableSync() {
   // Keep transport and config so status reporting / getReport still work
+  bool changed = enabled;
   enabled = false;
+  if (changed) {
+    notifyConfigChanged();
+  }
 }
 
 bool DBSyncManager::isSyncEnabled() {
@@ -285,7 +349,14 @@ bool DBSyncManager::enableListSync(String listName, QuarkListSyncOptions options
     Serial.println("ERROR:List does not exist ->" + listName);
     return false;
   }
-  return oplog->enable(listName, options.restore);
+  bool wasEnabled = oplog->isEnabled(listName);
+  if (!oplog->enable(listName, options.restore)) {
+    return false;
+  }
+  if (!wasEnabled) {
+    notifyConfigChanged();
+  }
+  return true;
 }
 
 // Highest "_idx" stored in a list, 0 if its records are not numbered
@@ -336,7 +407,14 @@ bool DBSyncManager::disableListSync(String listName) {
   }
   // Written first: a reset in between must not make the cloud copy look like
   // one this device lost
-  return oplog->markOff(listName) && (oplog->disable(listName) || oplog->get(listName) == NULL);
+  bool wasEnabled = oplog->isEnabled(listName);
+  if (!(oplog->markOff(listName) && (oplog->disable(listName) || oplog->get(listName) == NULL))) {
+    return false;
+  }
+  if (wasEnabled) {
+    notifyConfigChanged();
+  }
+  return true;
 }
 
 bool DBSyncManager::isListSyncEnabled(String listName) {
@@ -811,6 +889,7 @@ int DBSyncManager::syncCloud() {
   if (!online()) {
     return -1;
   }
+  markConnected();
   if (!transport->subscribe(config.subscribeTopic.c_str())) {
     Serial.println("ERROR: Sync subscribe failed ->" + config.subscribeTopic);
     return -1;
@@ -956,7 +1035,6 @@ bool DBSyncManager::sendStatusReport() {
   if (!transportConnected() || config.publishTopic.length() == 0) {
     return false;
   }
-  reportDeferred = false;
   std::vector<String> names;
   if (dbUtils != NULL) {
     dbUtils->listNames(&names);
@@ -1003,6 +1081,8 @@ bool DBSyncManager::sendStatusReport() {
     }
     if (isLast) {
       lastReportAt = millis();
+      reportDeferred = false;
+      pendingConfigReport = false;
       return true;
     }
     chunk++;
@@ -1011,10 +1091,11 @@ bool DBSyncManager::sendStatusReport() {
 
 bool DBSyncManager::reportStatus() {
   retryQueries();
+  markConnected();
   if (!transportConnected() || config.publishTopic.length() == 0) {
     return false;
   }
-  if (!reportDeferred && millis() - lastReportAt < __QUARKDB_STATUS_REPORT_INTERVAL_MS__) {
+  if (!reportDeferred && !pendingConfigReport && millis() - lastReportAt < __QUARKDB_STATUS_REPORT_INTERVAL_MS__) {
     return false;
   }
   if (reportHeld()) {
@@ -1061,8 +1142,10 @@ bool DBSyncManager::isQuarkDBMessage(const char* topic, const String& payload) {
 }
 
 bool DBSyncManager::handleMessage(const char* topic, const String& payload) {
+  markConnected();
+  bool wasHeld = reportHeld();
   bool handled = processMessage(topic, payload);
-  if (reportDeferred && !reportHeld()) {
+  if ((reportDeferred || (wasHeld && pendingConfigReport)) && !reportHeld()) {
     sendStatusReport();  // this message completed what the report waited for
   }
   return handled;
@@ -1677,7 +1760,11 @@ bool DBSyncManager::topicMatches(const char* filter, const char* topic) {
 // ------------------------------------------------- cloud import/export ----
 
 void DBSyncManager::setHttpClient(QuarkHttpClient* http) {
+  bool wasEnabled = cloudTask.isEnabled();
   cloudTask.setHttpClient(http);
+  if (cloudTask.isEnabled() != wasEnabled) {
+    notifyConfigChanged();
+  }
 }
 
 bool DBSyncManager::processCloudTask() {

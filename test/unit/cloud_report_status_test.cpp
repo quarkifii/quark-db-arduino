@@ -211,13 +211,12 @@ TEST_F(CloudReportStatusTest, DbStatusReflectsModifiedSyncAndCoreConfigsIncludin
   MockHttpClient http;
   ASSERT_TRUE(enableSync());
   ASSERT_TRUE(db.enableCloudTasks(&http));
-  ASSERT_TRUE(mqtt.connect("esp-1"));
-
   db.setMaxRecords(150);
   db.setMaxRecordSize(750);
   db.setMaxListCount(42);
   db.setMaxCachedList(3);
   db.setMaxCacheRecordsSize(8192);
+  ASSERT_TRUE(mqtt.connect("esp-1"));
 
   ASSERT_TRUE(cloudSends(getReportJson()));
   ASSERT_EQ(publishedCount(), 1u);
@@ -538,4 +537,145 @@ TEST_F(CloudReportStatusTest, PublishFailureDoesNotResetTimerAndTooSmallBufferFa
   advanceMillis(30000);
   EXPECT_FALSE(db.reportStatus());
   EXPECT_EQ(publishedCount(), 0u);
+}
+
+TEST_F(CloudReportStatusTest, SyncCoreAndListSyncChangesReportImmediatelyAndResetTimer) {
+  ASSERT_TRUE(db.createList("cfg"));
+  ASSERT_TRUE(enableSync());
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  // Still before first 30s report (setup phase changes did not fire early)
+  EXPECT_FALSE(db.reportStatus());
+
+  // Core config change while connected sends dbStatus immediately and resets 30s timer
+  advanceMillis(10000);
+  db.setMaxRecords(250);
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+  EXPECT_EQ(message(0)["coreConfig"]["maxRecord"].as<int>(), 250);
+
+  // Calling with the same value does not send
+  clearPublished();
+  db.setMaxRecords(250);
+  EXPECT_EQ(publishedCount(), 0u);
+
+  // 20s after immediate report (30s from boot): must NOT fire yet because timer reset
+  advanceMillis(20000);
+  EXPECT_FALSE(db.reportStatus());
+  EXPECT_EQ(publishedCount(), 0u);
+
+  // Remaining 10s triggers periodic report
+  advanceMillis(10000);
+  EXPECT_TRUE(db.reportStatus());
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+
+  // Other coreConfig setters (including cache limits and CLI) trigger immediately
+  clearPublished();
+  db.setMaxRecordSize(600);
+  db.setMaxListCount(50);
+  db.setMaxCachedList(3);
+  db.setMaxCacheRecordsSize(8192);
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus", "dbStatus", "dbStatus", "dbStatus"}));
+  EXPECT_EQ(message(3)["coreConfig"]["maxRecordSize"].as<int>(), 600);
+  EXPECT_EQ(message(3)["coreConfig"]["maxListCount"].as<int>(), 50);
+  EXPECT_EQ(message(3)["coreConfig"]["maxCachedList"].as<int>(), 3);
+  EXPECT_EQ(message(3)["coreConfig"]["maxCacheRecordsSize"].as<int>(), 8192);
+
+  // Calling cache/core setters with unchanged values is a no-op
+  clearPublished();
+  db.setMaxRecordSize(600);
+  db.setMaxListCount(50);
+  db.setMaxCachedList(3);
+  db.setMaxCacheRecordsSize(8192);
+  EXPECT_EQ(publishedCount(), 0u);
+
+  // enableCloudTasks, disableSync, and enableSync changes trigger immediately
+  clearPublished();
+  MockHttpClient http;
+  ASSERT_TRUE(db.enableCloudTasks(&http));
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+  EXPECT_TRUE(message(0)["syncConfig"]["cloudTasksEnabled"].as<bool>());
+
+  clearPublished();
+  ASSERT_TRUE(db.enableCloudTasks(&http));  // unchanged
+  EXPECT_EQ(publishedCount(), 0u);
+
+  clearPublished();
+  db.disableSync();
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+  EXPECT_FALSE(message(0)["syncConfig"]["isSyncEnabled"].as<bool>());
+
+  clearPublished();
+  db.disableSync();  // already disabled
+  EXPECT_EQ(publishedCount(), 0u);
+
+  // isListSyncEnabled changes even while isSyncEnabled == false
+  clearPublished();
+  ASSERT_TRUE(db.enableListSync("cfg"));
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+  EXPECT_TRUE(message(0)["listConfig"][0]["isListSyncEnabled"].as<bool>());
+
+  // Re-enabling an already-synced list (e.g. changing restore option) does not change isListSyncEnabled
+  clearPublished();
+  QuarkListSyncOptions opts;
+  opts.restore = QUARK_RESTORE_NEVER;
+  ASSERT_TRUE(db.enableListSync("cfg", opts));
+  EXPECT_EQ(publishedCount(), 0u);
+
+  clearPublished();
+  ASSERT_TRUE(db.disableListSync("cfg"));
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+  EXPECT_FALSE(message(0)["listConfig"][0]["isListSyncEnabled"].as<bool>());
+
+  // Re-enabling sync with identical config vs changed config
+  clearPublished();
+  ASSERT_TRUE(enableSync());  // isSyncEnabled false -> true
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+  EXPECT_TRUE(message(0)["syncConfig"]["isSyncEnabled"].as<bool>());
+
+  clearPublished();
+  ASSERT_TRUE(enableSync());  // unchanged
+  EXPECT_EQ(publishedCount(), 0u);
+
+  config.restoreOnMismatch = false;
+  ASSERT_TRUE(enableSync());
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+  EXPECT_FALSE(message(0)["syncConfig"]["restoreOnMismatch"].as<bool>());
+
+  // Timer was reset by the last change: 29s later does not fire, 30s does
+  clearPublished();
+  advanceMillis(29000);
+  EXPECT_FALSE(db.reportStatus());
+  advanceMillis(1000);
+  EXPECT_TRUE(db.reportStatus());
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+}
+
+TEST_F(CloudReportStatusTest, OfflineConfigChangesAfterConnectSendImmediatelyOnReconnectEvenWhenDisabled) {
+  ASSERT_TRUE(db.createList("cfg"));
+  ASSERT_TRUE(enableSync());
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  advanceMillis(30000);
+  ASSERT_TRUE(db.reportStatus());
+  clearPublished();
+
+  // Disconnect, then change coreConfig, list sync, and disableSync while offline
+  mqtt.disconnect();
+  db.setMaxRecords(120);
+  ASSERT_TRUE(db.enableListSync("cfg"));
+  db.disableSync();
+  EXPECT_EQ(publishedCount(), 0u);
+
+  // Reconnect with enableSync == false: reportStatus() sends immediately and resets 30s timer
+  ASSERT_TRUE(mqtt.connect("esp-1"));
+  EXPECT_TRUE(db.reportStatus());
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
+  EXPECT_FALSE(message(0)["syncConfig"]["isSyncEnabled"].as<bool>());
+  EXPECT_EQ(message(0)["coreConfig"]["maxRecord"].as<int>(), 120);
+  EXPECT_TRUE(message(0)["listConfig"][0]["isListSyncEnabled"].as<bool>());
+
+  clearPublished();
+  advanceMillis(29000);
+  EXPECT_FALSE(db.reportStatus());
+  advanceMillis(1000);
+  EXPECT_TRUE(db.reportStatus());
+  ASSERT_EQ(types(), (std::vector<std::string>{"dbStatus"}));
 }
